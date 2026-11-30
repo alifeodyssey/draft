@@ -50,6 +50,12 @@ torso_lx: 0.5
 torso_ly: 0.30
 torso_lz: 0.20
 torso_chamfer: 0.35
+matlab_exchange_version: 0
+_matlab_linked: "${{0: False, 1: True}[matlab_exchange_version]}"
+_torso_outline: >-
+  ${[[-torso_ly / 2, -torso_lz / 2], [torso_ly / 2, -torso_lz / 2],
+  [torso_ly / 2, torso_lz / 2], [-torso_ly / 2, torso_lz / 2]]
+  if _matlab_linked else rect_outline(torso_ly, torso_lz, torso_chamfer)}
 upper_leg_link_length: 0.24
 lower_leg_link_length: 0.23
 thigh_cant_deg: 30.0
@@ -58,8 +64,17 @@ thigh_cant_rad: ${thigh_cant_deg * pi / 180}
 # These are poses, not changes to the mechanical zero or joint travel.
 standing_j1_deg: -20.0
 standing_j1_rad: ${standing_j1_deg * pi / 180}
+standing_j2_deg: 0.0
+standing_j2_rad: ${standing_j2_deg * pi / 180}
 standing_j3_deg: ${2 * (standing_j1_deg - thigh_cant_deg)}
 standing_j3_rad: ${standing_j3_deg * pi / 180}
+# The MATLAB exchange v1 supports level poses with equal leg angles and J2=0.
+crouched_j1_deg: -36.0
+crouched_j2_deg: 0.0
+crouched_j3_deg: -160.0
+crouched_j1_rad: ${crouched_j1_deg * pi / 180}
+crouched_j2_rad: ${crouched_j2_deg * pi / 180}
+crouched_j3_rad: ${crouched_j3_deg * pi / 180}
 assembly_clearance: 0.005
 link_motor_penetration: 0.005
 link_render_radius_scale: 0.70
@@ -81,10 +96,13 @@ shank_rho: 637.1
 motor_rho: 2700.0
 
 # Envelope-derived assembly, not measured dimensions. J1 housings sit beyond
-# the front/rear end faces, with their axial envelopes inside the torso width.
+# the front/rear end faces. The linked design specifies their inner face gap.
 # The coaxial abduction member still carries the J2 stator outwards along y.
 j1_mount_x: ${torso_lx / 2 + j1_motor_r + assembly_clearance}
-j1_mount_y: ${torso_ly / 2 - j1_motor_L / 2 - assembly_clearance}
+j1_motor_inner_clearance_m: null
+j1_mount_y: >-
+  ${(j1_motor_inner_clearance_m + j1_motor_L) / 2 if _matlab_linked
+  else torso_ly / 2 - j1_motor_L / 2 - assembly_clearance}
 # Also clear the J3 housing from the thicker torso throughout the folded pose.
 hip_abduction_link_length: ${j1_motor_L / 2 + max(j2_motor_r + assembly_clearance, j3_motor_L / 2 + 2 * assembly_clearance)}
 hip_link_render_r: ${min(j1_motor_r, j2_motor_r, j2_motor_L / 2) * link_render_radius_scale}
@@ -103,6 +121,11 @@ thigh_joint_span: ${sqrt(upper_leg_link_length ** 2 + j2_output_offset ** 2 + 2 
 size_metric_expr: ${thigh_joint_span + lower_leg_link_length}
 standing_height: ${j2_output_offset + (upper_leg_link_length + lower_leg_link_length) * cos(thigh_cant_rad) + wheel_radius}
 standing_pose_height: ${j2_output_offset * cos(standing_j1_rad) + upper_leg_link_length * cos(thigh_cant_rad - standing_j1_rad) + lower_leg_link_length * cos(thigh_cant_rad - standing_j1_rad + standing_j3_rad) + wheel_radius}
+crouched_pose_height: >-
+  ${j2_output_offset * cos(crouched_j1_rad)
+  + upper_leg_link_length * cos(thigh_cant_rad - crouched_j1_rad)
+  + lower_leg_link_length * cos(thigh_cant_rad - crouched_j1_rad + crouched_j3_rad)
+  + wheel_radius}
 
 # sx only selects the front/rear mount; all knees share the rearward layout.
 # sy selects left/right placement and mirrored yaw commands.

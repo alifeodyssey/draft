@@ -3,5 +3,5 @@ name: torso
 axis: x
 density_param: torso_rho
 layers:
-  - {pos: "${-torso_lx / 2}", lx: "${torso_ly}", ly: "${torso_lz}", chamfer: "${torso_chamfer}"}
-  - {pos: "${torso_lx / 2}", lx: "${torso_ly}", ly: "${torso_lz}", chamfer: "${torso_chamfer}"}
+  - {pos: "${-torso_lx / 2}", polygon: "${_torso_outline}"}
+  - {pos: "${torso_lx / 2}", polygon: "${_torso_outline}"}

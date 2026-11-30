@@ -97,6 +97,7 @@ def test_joint_motor_and_foot_inventory(generated):
     assert not any('hip_roll' in name for name in hinges)
     assert sum(model.geom_type == mujoco.mjtGeom.mjGEOM_SPHERE) == 0
     assert model.nu == 4
+    assert [model.key(i).name for i in range(model.nkey)] == ['standing']
     motors = [model.geom(i).name for i in range(model.ngeom)
               if model.geom(i).name.endswith('_motor')]
     assert len(motors) == 16
@@ -380,6 +381,66 @@ def test_standing_parameters_regenerate_keyframe_and_ground_height(tmp_path, ove
             expected_knee, abs=5e-4)
         assert data.site_xpos[model.site(f'{leg}_foot').id, 2] == pytest.approx(
             params['wheel_radius'], abs=3e-6)
+
+
+def test_matlab_linked_model_matches_two_reference_poses(tmp_path):
+    from draft.generation.wheel_leg_inspection import inspect_matlab_keyframes
+
+    overrides = {
+        'matlab_exchange_version': 1,
+        'torso_lx': .50, 'torso_ly': .30, 'torso_lz': .18,
+        'upper_leg_link_length': .26, 'lower_leg_link_length': .24,
+        'j1_mount_x': .315, 'j1_motor_inner_clearance_m': .18,
+        'hip_abduction_link_length': .086, 'j2_output_offset': .0428,
+        'shank_outboard_offset': .04868, 'hip_link_render_r': .0196,
+        'upper_leg_link_render_r': .0196, 'lower_leg_link_render_r': .01568,
+        'j1_range': [-2.5, 2.5], 'j2_range': [-1.5708, 1.5708], 'j3_range': [-2.8, 1.5708],
+        'standing_j1_deg': -20., 'standing_j2_deg': 0., 'standing_j3_deg': -90.,
+        'crouched_j1_deg': -36., 'crouched_j2_deg': 0., 'crouched_j3_deg': -160.,
+    }
+    # Independent kinematic reference in the MATLAB design coordinates.
+    reference = {'wheel_radius_m': .0645, 'wheel_width_m': .06025,
+                 'total_mass_kg': 32.25, 'poses': {}}
+    for name in ('standing', 'crouched'):
+        q1, q2, q3 = [math.radians(overrides[f'{name}_j{j}_deg']) for j in (1, 2, 3)]
+        hip_rotation = _ry(-q1)
+        thigh = _ry(math.pi / 6 - q1)
+        shank = _ry(math.pi / 6 - q1 + q3)
+        hip_to_knee = hip_rotation @ [0, 0, -.0428] + thigh @ [0, 0, -.26]
+        knee_to_wheel_z = (shank @ [0, 0, -.24])[2]
+        base = [0., 0., float(.0645 - hip_to_knee[2] - knee_to_wheel_z)]
+        state = {'base_position_m': base, 'base_quaternion_wxyz': [1, 0, 0, 0],
+                 'center_of_mass_m': [0, 0, .2], 'joints': {}, 'wheel_centers_m': {}}
+        for leg, sx, sy in LEGS:
+            j1 = np.array(base) + [sx * .315, sy * .13, 0.]
+            j2 = j1 + [0., sy * .086, 0.]
+            j3 = j2 + hip_to_knee
+            j4 = j3 + shank @ [0., sy * (.04868 + .050805), -.24]
+            axes = ([0, -1, 0], hip_rotation @ [0, 0, -sy], [0, 1, 0], [0, 1, 0])
+            for j, (center, axis, angle) in enumerate(zip((j1, j2, j3, j4), axes, (q1, q2, q3, 0.)), 1):
+                state['joints'][f'{leg}_j{j}'] = {
+                    'center_m': center.tolist(), 'axis': np.asarray(axis).tolist(), 'angle_rad': angle,
+                }
+            state['wheel_centers_m'][leg] = j4.tolist()
+        reference['poses'][name] = state
+
+    overrides['_matlab_reference'] = reference
+    RobotGenerator(robot_dir('galileo_x')).generate(tmp_path, params_override=overrides)
+    params = yaml.safe_load((tmp_path / 'parameters_resolved.yaml').read_text(encoding='utf-8'))
+    model = mujoco.MjModel.from_xml_path(str(tmp_path / 'scene.xml'))
+    result = inspect_matlab_keyframes(model, params, overrides)
+    assert result['valid'], result['errors']
+    assert result['inventory']['keyframes'] == ['standing', 'crouched']
+    assert result['inventory']['nu'] == 12
+    assert result['torso_size_m'] == pytest.approx([.5, .3, .18], abs=1e-6)
+    assert result['j1_motor_inner_clearance_m'] == pytest.approx({'front': .18, 'rear': .18}, abs=1e-6)
+
+    # J2=0 in both poses. A sign error must still be detected.
+    axis = reference['poses']['crouched']['joints']['fl_j2']['axis']
+    reference['poses']['crouched']['joints']['fl_j2']['axis'] = [-v for v in axis]
+    result = inspect_matlab_keyframes(model, params, overrides)
+    assert not result['valid']
+    assert result['poses']['crouched']['joints']['fl_j2']['axis_error_deg'] == pytest.approx(180, abs=1e-3)
 
 
 @pytest.mark.parametrize('overrides, joint', [

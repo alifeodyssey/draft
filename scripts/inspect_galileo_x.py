@@ -18,7 +18,7 @@ import mujoco
 import numpy as np
 import yaml
 
-from draft.generation.wheel_leg_inspection import inspect_sitting
+from draft.generation.wheel_leg_inspection import inspect_matlab_keyframes, inspect_sitting
 
 
 def render_artifacts(folder: Path, output: Path, result, params: dict) -> None:
@@ -176,15 +176,56 @@ def render_artifacts(folder: Path, output: Path, result, params: dict) -> None:
         plt.close(fig)
 
 
+def inspect_matlab_exchange(folder: Path, output: Path) -> int:
+    files = {
+        'overrides': folder / 'galileo_x_override.json',
+        'parameters': folder / 'parameters_resolved.yaml',
+        'feasibility': folder / 'feasibility_report.yaml',
+        'scene': folder / 'scene.xml',
+        'model': folder / 'galileo_x.xml',
+    }
+    try:
+        overrides = json.loads(files['overrides'].read_text(encoding='utf-8'))
+        params = yaml.safe_load(files['parameters'].read_text(encoding='utf-8'))
+        feasibility = yaml.safe_load(files['feasibility'].read_text(encoding='utf-8'))
+        if not all(isinstance(x, dict) for x in (overrides, params, feasibility)):
+            raise ValueError('Expected parameter and feasibility mappings')
+        model = mujoco.MjModel.from_xml_path(str(files['scene']))
+        report = inspect_matlab_keyframes(model, params, overrides)
+        report['source'] = {key: {'file': path.name, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+                            for key, path in files.items()}
+        report['mass']['feasibility_report_kg'] = float(feasibility['total_mass_kg'])
+        if not np.isclose(report['mass']['feasibility_report_kg'], report['mass']['draft_kg'],
+                          rtol=0, atol=1e-3):
+            report['errors'].append('Compiled mass differs from the Draft feasibility report')
+            report['valid'] = False
+    except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as exc:
+        report = {'valid': False, 'errors': [str(exc)]}
+    destination = output / 'pose_comparison.json'
+    destination.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+    if not report['valid']:
+        print('ERROR ' + '; '.join(report['errors']))
+        print(destination)
+        return 2
+    print(f'PASS standing and crouched compared with MATLAB -> {destination}')
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('model_dir', type=Path)
     parser.add_argument('--output-dir', type=Path)
     parser.add_argument('--render', action='store_true')
+    parser.add_argument('--matlab-poses', action='store_true',
+                        help='compare the linked keyframes with the original MATLAB override')
     args = parser.parse_args()
+    if args.matlab_poses and args.render:
+        parser.error('--render applies to the sitting-path inspection')
     folder = args.model_dir.resolve()
     output = args.output_dir or folder / 'inspection'
     output.mkdir(parents=True, exist_ok=True)
+    if args.matlab_poses:
+        return inspect_matlab_exchange(folder, output)
     params_file, xml_file = folder / 'parameters_resolved.yaml', folder / 'galileo_x.xml'
     params = yaml.safe_load(params_file.read_text(encoding='utf-8'))
     model = mujoco.MjModel.from_xml_path(str(xml_file))

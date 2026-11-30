@@ -13,27 +13,22 @@ sensors:
   - {type: accelerometer, name: imu_lin_acc, site: imu}
 
 # Named joints avoid coupling the pose to the compiler's qpos ordering.
-# The free-joint position lowers the torso for the crouch; qpos0 stays unchanged.
-keyframes:
-  - name: standing
-    joints:
-      torso_link_freejoint: [0, 0, "${standing_pose_height}", 1, 0, 0, 0]
-      fl_j1: ${standing_j1_rad}
-      fl_j2: 0
-      fl_j3: ${standing_j3_rad}
-      fl_j4: 0
-      fr_j1: ${standing_j1_rad}
-      fr_j2: 0
-      fr_j3: ${standing_j3_rad}
-      fr_j4: 0
-      rl_j1: ${standing_j1_rad}
-      rl_j2: 0
-      rl_j3: ${standing_j3_rad}
-      rl_j4: 0
-      rr_j1: ${standing_j1_rad}
-      rr_j2: 0
-      rr_j3: ${standing_j3_rad}
-      rr_j4: 0
+# Fold the expression into one line so the resolver can return both named maps.
+# The free-joint values here are xyz+wxyz. The mechanical zero is separate.
+keyframes: >-
+  ${[{'name': 'standing', 'joints': {
+  'torso_link_freejoint': [0, 0, standing_pose_height, 1, 0, 0, 0],
+  'fl_j1': standing_j1_rad, 'fl_j2': standing_j2_rad, 'fl_j3': standing_j3_rad, 'fl_j4': 0,
+  'fr_j1': standing_j1_rad, 'fr_j2': standing_j2_rad, 'fr_j3': standing_j3_rad, 'fr_j4': 0,
+  'rl_j1': standing_j1_rad, 'rl_j2': standing_j2_rad, 'rl_j3': standing_j3_rad, 'rl_j4': 0,
+  'rr_j1': standing_j1_rad, 'rr_j2': standing_j2_rad, 'rr_j3': standing_j3_rad, 'rr_j4': 0
+  }}] + ([{'name': 'crouched', 'joints': {
+  'torso_link_freejoint': [0, 0, crouched_pose_height, 1, 0, 0, 0],
+  'fl_j1': crouched_j1_rad, 'fl_j2': crouched_j2_rad, 'fl_j3': crouched_j3_rad, 'fl_j4': 0,
+  'fr_j1': crouched_j1_rad, 'fr_j2': crouched_j2_rad, 'fr_j3': crouched_j3_rad, 'fr_j4': 0,
+  'rl_j1': crouched_j1_rad, 'rl_j2': crouched_j2_rad, 'rl_j3': crouched_j3_rad, 'rl_j4': 0,
+  'rr_j1': crouched_j1_rad, 'rr_j2': crouched_j2_rad, 'rr_j3': crouched_j3_rad, 'rr_j4': 0
+  }}] if _matlab_linked else [])}
 
 children:
   - for_each: ${_legs}
@@ -56,6 +51,7 @@ children:
             axis: -y
             range: ${j1_range}
             motor_class: ${j1_mot}
+            actuator: "${'motor' if _matlab_linked else None}"
           geometry:
             link_axis: "${'y' if leg.sy > 0 else '-y'}"
             link_l: ${hip_abduction_link_length}
@@ -73,6 +69,7 @@ children:
                 axis: "${'-z' if leg.sy > 0 else 'z'}"
                 range: ${j2_range}
                 motor_class: ${j2_mot}
+                actuator: "${'motor' if _matlab_linked else None}"
               geometry:
                 link_axis: -z
                 link_l: ${j2_output_offset}
@@ -103,6 +100,7 @@ children:
                         axis: y
                         range: ${j3_range}
                         motor_class: ${j3_mot}
+                        actuator: "${'motor' if _matlab_linked else None}"
                       geometry:
                         link_axis: "${'y' if leg.sy > 0 else '-y'}"
                         link_l: ${shank_outboard_offset}
@@ -139,7 +137,7 @@ children:
                                     name: ${leg.name}_j4
                                     axis: y
                                     limited: false
-                                    actuator: motor
+                                    actuator: "${None if _matlab_linked else 'motor'}"
                                     motor_class: ${j4_mot}
                                   geometry:
                                     shape: cylinder
