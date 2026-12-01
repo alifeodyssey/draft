@@ -125,7 +125,7 @@ def floor_gap(model: mujoco.MjModel, data: mujoco.MjData, gi: int) -> float:
     raise ValueError(f'unsupported floor-distance geom: {model.geom(gi).name}')
 
 
-def _bolted_pairs(legs: list[str]) -> dict[frozenset, str]:
+def _bolted_pairs(model: mujoco.MjModel, legs: list[str]) -> dict[frozenset, str]:
     # Explicit physical seams only. In particular, wheel/thigh, wheel/shank and
     # shank/J3 pairs remain live even if the generated contact filters hide them.
     seams = [
@@ -138,8 +138,14 @@ def _bolted_pairs(legs: list[str]) -> dict[frozenset, str]:
         ('j4_housing_link', 'wheel_geom', 'stationary shaft inside wheel hub proxy'),
         ('j4_housing_motor', 'wheel_geom', 'motor nested inside wheel hub proxy'),
     ]
-    return {frozenset((f'{leg}_{a}', f'{leg}_{b}')): why
-            for leg in legs for a, b, why in seams}
+    pairs = {frozenset((f'{leg}_{a}', f'{leg}_{b}')): why
+             for leg in legs for a, b, why in seams}
+    payload = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, 'top_payload_geom')
+    if payload >= 0:
+        torso = model.geom('torso_link_mesh').id
+        if model.body_weldid[model.geom_bodyid[payload]] == model.body_weldid[model.geom_bodyid[torso]]:
+            pairs[frozenset(('torso_link_mesh', 'top_payload_geom'))] = 'fixed payload mounting face'
+    return pairs
 
 
 def _clearance_geometries(model, seams):
@@ -156,7 +162,7 @@ def inspect_sitting(model: mujoco.MjModel, params: dict,
     fractions, poses = sitting_path(model, params)
     data = mujoco.MjData(model)
     legs = [leg['name'] for leg in params['_legs']]
-    seams = _bolted_pairs(legs)
+    seams = _bolted_pairs(model, legs)
     solids, pairs = _clearance_geometries(model, seams)
     wheels = [model.geom(f'{leg}_wheel_geom').id for leg in legs]
     torso = model.geom('torso_link_mesh').id
@@ -285,7 +291,7 @@ def inspect_matlab_keyframes(model: mujoco.MjModel, params: dict, overrides: dic
     torso = model.geom('torso_link_mesh').id
     torso_body = model.body('torso_link').id
     wheels = {leg: model.geom(f'{leg}_wheel_geom').id for leg in legs}
-    seams = _bolted_pairs(legs)
+    seams = _bolted_pairs(model, legs)
     for leg in legs:
         # These exact connection envelopes already overlap in the MATLAB model.
         seams[frozenset((f'{leg}_thigh_link_motor', f'{leg}_shank_link_link'))] = 'J3 output attachment'

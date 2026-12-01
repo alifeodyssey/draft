@@ -50,6 +50,13 @@ torso_lx: 0.5
 torso_ly: 0.30
 torso_lz: 0.20
 torso_chamfer: 0.35
+
+# Additional payload mounted on top of the torso. Set the mass to 0 to omit it.
+payload_mass_kg: 60.0
+payload_lx: 0.30
+payload_ly: 0.25
+payload_lz: 0.10
+
 matlab_exchange_version: 0
 _matlab_linked: "${{0: False, 1: True}[matlab_exchange_version]}"
 _torso_outline: >-

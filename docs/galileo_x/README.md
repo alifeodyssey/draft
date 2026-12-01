@@ -56,6 +56,38 @@ J1/J2/J3 使用 `motor_catalog.json` 中的 JM150/JM100/JM250，质量和圆柱�
 内/外转子类型保留为元数据，外包络碰撞不建孔。资料图片位于工作区 `motor/`，
 本地电机表保存图片哈希及数据来源，不更改原论文的 114 款电机数据。
 
+## 躯干顶部载荷
+
+`payload_mass_kg` 默认为 60 kg，`payload_lx`、`payload_ly`、`payload_lz` 默认是
+0.30、0.25、0.10 m。均匀箱体在躯干顶部居中固定，其质量与惯量参与动力学，
+碰撞几何随躯干运动。设置 `payload_mass_kg: 0` 可移除箱体。
+`feasibility_report.yaml` 的 `mass_kg.payload` 单独列出载荷质量。
+
+带载起立沿用 MATLAB 导出的几何参数和 `standup_reference.csv`。
+使用默认载荷时直接以 MATLAB 的 JSON 作为 `--overrides`。
+自定义工况时，将载荷参数与 MATLAB 几何参数一起写在同一份覆盖文件中。
+生成模型后将其目录和轨迹 CSV 传给 `scripts/simulate_galileo_standup.py`。
+逐步日志中的 `hardware_ground_normal_n` 和摘要中的 `hardware_floor_contact`
+记录膝部等非轮部件是否分担地面载荷。
+
+## 起立动作与力矩回放
+
+将生成的 `scene.xml` 与同一工况的 `standup_dynamics.csv` 传给回放脚本。
+`$galileoScene` 和 `$galileoDynamics` 分别指向这两个文件。
+
+```powershell
+python -X utf8 scripts/render_galileo_standup.py $galileoScene $galileoDynamics --play
+```
+
+默认把 `standup_replay.mp4` 和 `standup_replay.html` 写入动力学 CSV 旁的 `replay` 目录。
+打开 HTML 可播放、暂停、拖动进度和全屏。支持用 `--output-dir` 指定新的输出目录。
+渲染使用 MuJoCo、Matplotlib 和 FFmpeg。FFmpeg 可通过 `--ffmpeg` 指定，也可从
+`PATH` 或 Python 的 `imageio-ffmpeg` 获取。
+
+脚本按编译模型的关节地址恢复每条记录的 23 个位置坐标，包含浮动躯干的 wxyz
+四元数和四个 J4 轮轴角。默认按 60 fps 取最近的已记录样本并保留首尾姿态，
+可用 `--fps` 调整。上方的模型、下方的关节输出力矩和时间游标共用同一个样本。
+
 ## 当前默认参数与来源
 
 | 参数 | 当前默认值 | 来源 |

@@ -117,6 +117,33 @@ def test_joint_motor_and_foot_inventory(generated):
         'J1': 'JM150', 'J2': 'JM100', 'J3': 'JM250', 'J4': 'AK70-10'}
 
 
+def test_top_payload_is_fixed_and_can_be_disabled(generated, tmp_path):
+    model, params, report = generated
+    payload = model.body('top_payload')
+    geom = model.geom('top_payload_geom')
+    assert geom.bodyid[0] == payload.id
+    assert payload.parentid[0] == model.body('torso_link').id
+    assert payload.jntnum[0] == 0
+    assert payload.mass[0] == report['mass_kg']['payload'] == 60.0
+    assert geom.type[0] == mujoco.mjtGeom.mjGEOM_BOX
+    assert geom.contype[0] and geom.conaffinity[0]
+    np.testing.assert_allclose(2 * geom.size, [0.30, 0.25, 0.10], atol=1e-12)
+    np.testing.assert_allclose(payload.pos, [0, 0, params['torso_lz'] / 2 + .05], atol=1e-12)
+    rotation = np.empty(9)
+    mujoco.mju_quat2Mat(rotation, payload.iquat)
+    rotation = rotation.reshape(3, 3)
+    inertia = rotation @ np.diag(payload.inertia) @ rotation.T
+    np.testing.assert_allclose(inertia, np.diag([.3625, .5, .7625]), atol=1e-12)
+
+    RobotGenerator(robot_dir('galileo_x')).generate(tmp_path, params_override={'payload_mass_kg': 0})
+    unloaded = mujoco.MjModel.from_xml_path(str(tmp_path / 'galileo_x.xml'))
+    assert mujoco.mj_name2id(unloaded, mujoco.mjtObj.mjOBJ_GEOM, 'top_payload_geom') == -1
+    assert (unloaded.njnt, unloaded.nq, unloaded.nv, unloaded.nu) == (
+        model.njnt, model.nq, model.nv, model.nu)
+    np.testing.assert_array_equal(unloaded.key_qpos, model.key_qpos)
+    assert mujoco.mj_getTotalmass(model) - mujoco.mj_getTotalmass(unloaded) == pytest.approx(60.0)
+
+
 def test_motor_masses_are_attached_to_the_upstream_rigid_assembly(generated):
     model, _, _ = generated
     for leg, _, _ in LEGS:

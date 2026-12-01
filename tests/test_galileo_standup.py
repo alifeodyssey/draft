@@ -1,4 +1,4 @@
-"""Regression for the timed control and the diagnostic-only geometry columns."""
+"""Regression for timed stand-up control and exact dynamics-log replay."""
 
 import runpy
 
@@ -56,3 +56,38 @@ def test_standup_uses_only_j1_j2_j3_references_for_control(tmp_path):
         t = np.minimum(actual["time"], 1)
         expected = initial[index] + (10*t**3 - 15*t**4 + 6*t**5) * travel[index]
         np.testing.assert_allclose(actual[f"{joint}_q_ref"], expected, rtol=0, atol=1e-12)
+
+
+def test_replay_reads_all_coordinates_by_name_and_keeps_endpoints(tmp_path):
+    replay = runpy.run_path(str(repo_root() / "scripts" / "render_galileo_standup.py"))
+    legs = ("fl", "fr", "rl", "rr")
+    names = [f"{leg}_j{role}" for leg in reversed(legs) for role in (4, 3, 2, 1)]
+    bodies = "".join(f'<body><joint name="{name}"/><geom size=".01"/></body>' for name in names)
+    model = mujoco.MjModel.from_xml_string(
+        '<mujoco><worldbody><body name="torso_link"><freejoint name="torso_link_freejoint"/>'
+        f'<geom size=".1"/>{bodies}</body></worldbody></mujoco>'
+    )
+    time = np.array([0, .002, .004, .006, .008, .009])
+    expected_pose = np.arange(len(time) * model.nq).reshape(-1, model.nq) / 10
+    quaternion = expected_pose[:, 3:7]
+    quaternion /= np.linalg.norm(quaternion, axis=1, keepdims=True)
+    expected_torque = np.arange(len(time) * 12).reshape(-1, 4, 3) / 10
+    fields = {"time": time}
+    for i, name in enumerate(("x_m", "y_m", "z_m", "qw", "qx", "qy", "qz")):
+        fields[f"torso_{name}"] = expected_pose[:, i]
+    for name in names:
+        fields[f"{name}_q_rad"] = expected_pose[:, model.joint(name).qposadr[0]]
+    for i, leg in enumerate(legs):
+        for role in range(1, 4):
+            fields[f"{leg}_j{role}_tau_applied_nm"] = expected_torque[:, i, role - 1]
+            fields[f"{leg}_j{role}_tau_pd_nm"] = -1 - expected_torque[:, i, role - 1]
+
+    log = tmp_path / "standup_dynamics.csv"
+    headers = list(reversed(fields))
+    np.savetxt(log, np.column_stack([fields[name] for name in headers]),
+               delimiter=",", header=",".join(headers), comments="")
+    actual_time, pose, torque = replay["read_dynamics"](model, log)
+    np.testing.assert_array_equal(actual_time, time)
+    np.testing.assert_array_equal(pose, expected_pose)
+    np.testing.assert_array_equal(torque, expected_torque)
+    np.testing.assert_array_equal(replay["video_indices"](actual_time, 250), [0, 2, 4, 5])

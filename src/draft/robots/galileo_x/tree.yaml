@@ -174,3 +174,19 @@ children:
                                         lz: ${wheel_radius * 0.18}
                                         color: 1 0.65 0.12 1
                                         decorative: true
+
+  - for_each: "${[{'name': 'top_payload'}] if payload_mass_kg > 0 else []}"
+    as: payload
+    node:
+      name: ${payload.name}
+      type: geom
+      pos: [0, 0, "${torso_lz / 2 + payload_lz / 2}"]
+      geometry:
+        shape: box
+        r: 0.1  # Required by the primitive builder; the box uses lx, ly, lz.
+        lx: ${payload_lx}
+        ly: ${payload_ly}
+        lz: ${payload_lz}
+        mass: ${payload_mass_kg}
+        role: payload
+        color: "0.45 0.48 0.52 1.0"
