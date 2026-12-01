@@ -19,11 +19,25 @@ python -X utf8 scripts/inspect_galileo_x.py generated/galileo_x_<timestamp> --re
 轮胎等非电机独立输入；使用当前型号映射和派生表达式，不带入旧 L 类或 `j*_mot: L`，
 也不要让旧球足或旧电机包络表达式覆盖新高度。
 
-`Reset pose` 恢复原生 `standing` keyframe，`Zero pose` 检查机械零位。停止物理
-运行也恢复站姿。轮轴显示为 `Continuous hinge`，四个角速度滑块可独立正反向预览，
-范围取生成模型的速度能力元数据。原始角度连续累计，界面只对显示相位取模。
-`Stop wheel preview` 停止全部轮速；加载、重置、进入物理运行都会清零预览速度。
-预览直接更新运动学姿态，不是地面驾驶控制器。
+首次打开时，`Compact Mode` 显示三维视口和 `Pose Editor`。在 `View` 中勾选
+面板，或用 `Full Mode` 显示完整界面。点击面板标题可折叠内容，`Hide` 隐藏整块
+面板，可在菜单中勾选恢复。隐藏全部编辑面板后，页面会提供 `Show Pose Editor`
+和 `Restore Compact Layout`。浏览器分别记住两套布局。重新显示三维视口时，
+视口会重新连接当前模型。
+
+暂停物理运行后，在 `Torso Pitch` 拖动滑块，或输入 −180° 至 +180° 的角度并按
+Enter。步长为 0.5°。正角绕世界 +Y 轴使机头向下。`Pitch Reset` 将 Pitch
+归零，保留基座位置和腿关节角。四条腿的 J1、J2、J3 在 `Leg Joints` 中分组。
+
+用 `Save Pose` 为当前姿态命名。姿态保存在所选设计目录的 `poses.json` 中，
+包括浮动基座位置、四元数和全部关节角。在 `Pose to load` 中选择已保存姿态或
+模型自带关键帧，再点 `Load Pose` 读取。工具栏的 `Save…` 用于另存设计参数。
+`Reset pose` 恢复原生 `standing` 关键帧，`Zero pose` 检查机械零位。
+
+`Simulation Settings` 提供 `Simulate`、`Stop physics` 和四轮独立预览。
+角速度范围取模型的速度能力元数据，界面只对显示相位取模。`Stop wheel preview`
+清零四个预览速度。切换模型、读取或重置姿态及进入物理运行也会清零轮速。
+停止物理运行时恢复站姿。
 
 ## 结构、轴向和质量
 
@@ -62,6 +76,10 @@ J1/J2/J3 使用 `motor_catalog.json` 中的 JM150/JM100/JM250，质量和圆柱�
 0.30、0.25、0.10 m。均匀箱体在躯干顶部居中固定，其质量与惯量参与动力学，
 碰撞几何随躯干运动。设置 `payload_mass_kg: 0` 可移除箱体。
 `feasibility_report.yaml` 的 `mass_kg.payload` 单独列出载荷质量。
+
+暂停物理运行后，可从 `View → Top Payload` 装卸箱体。卸载会重新生成当前设计，
+保留编辑中的姿态。再次启动 `Simulate` 时，使用已移除箱体及其碰撞几何、质量
+和惯量的模型。重新装载时恢复上次的正载荷质量，保留箱体尺寸。
 
 带载起立沿用 MATLAB 导出的几何参数和 `standup_reference.csv`。
 使用默认载荷时直接以 MATLAB 的 JSON 作为 `--overrides`。

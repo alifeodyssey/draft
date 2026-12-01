@@ -295,8 +295,11 @@ def test_editor_selects_changes_and_regenerates_galileo_x(tmp_path):
         loaded.append(load_model(path))
         return True
 
-    viewer = SimpleNamespace(port=0, simulate=False, has_standing_pose=False, joints=lambda: [],
-                             load_model=view, set_status=lambda text: None)
+    viewer = SimpleNamespace(
+        port=0, pose_state=lambda: {'joints': [], 'torso_pitch': None, 'simulate': False},
+        model_info=lambda: {'keyframes': [], 'sensors': [], 'can_save_pose': False, 'payload_mass': 0},
+        load_model=view, clear_model=lambda: None, set_status=lambda text: None,
+    )
     editor = WebEditor(viewer, repo_root())
     editor.generated_base = tmp_path
 
@@ -495,7 +498,11 @@ def test_viewer_load_reset_zero_reload_and_stop_restore_named_stance(generated, 
     viewer.port = 0
     viewer._scene_lock = threading.Lock()
     viewer._simulate = False
-    assert viewer.load_model(tmp_path / 'galileo_x.xml')
+    folder = tmp_path / 'galileo_x_fixture'
+    folder.mkdir()
+    xml = folder / 'galileo_x.xml'
+    xml.touch()
+    assert viewer.load_model(xml)
     assert viewer.has_standing_pose
     expected = _standing(model).qpos.copy()
     np.testing.assert_allclose(viewer._mj_data.qpos, expected)
@@ -516,7 +523,7 @@ def test_viewer_load_reset_zero_reload_and_stop_restore_named_stance(generated, 
 
     asyncio.run(exercise())
     viewer.reset_pose(zero=True)
-    assert viewer.load_model(tmp_path / 'galileo_x.xml')
+    assert viewer.load_model(xml)
     np.testing.assert_allclose(viewer._mj_data.qpos, expected)
 
 

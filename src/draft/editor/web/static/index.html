@@ -17,6 +17,22 @@
     </label>
     <button id="refresh" class="btn ghost" title="Rescan generated/">↺</button>
     <span class="spacer"></span>
+    <details id="view-menu" class="view-menu">
+      <summary class="btn ghost">View</summary>
+      <div class="view-popup">
+        <div class="segmented layout-modes" aria-label="Layout mode">
+          <button type="button" data-mode="compact">Compact Mode</button>
+          <button type="button" data-mode="full">Full Mode</button>
+        </div>
+        <div id="panel-toggles" class="view-toggles" aria-label="Visible panels"></div>
+        <label id="top-payload-row" class="view-toggle payload-toggle" hidden>
+          <input id="top-payload" type="checkbox">
+          <span>Top Payload</span>
+          <output id="payload-mass"></output>
+        </label>
+        <button id="restore-compact" type="button" class="btn">Restore Compact Layout</button>
+      </div>
+    </details>
     <button id="embed" class="btn ghost" aria-pressed="true"
             title="Show or hide the 3D pane">3D</button>
     <a id="viser" class="btn ghost" target="_blank" rel="noopener"
@@ -28,11 +44,16 @@
     <button id="reset" class="btn">Reset fields</button>
     <button id="save" class="btn">Save…</button>
     <span class="spacer"></span>
-    <output id="status" class="status">Connecting…</output>
+    <output id="status" class="status" aria-live="polite">Connecting…</output>
   </div>
 </header>
 
 <div id="shell" class="shell">
+  <div id="layout-recovery" class="layout-recovery" hidden>
+    <span>Editor panels are hidden.</span>
+    <button id="show-pose" type="button" class="btn primary">Show Pose Editor</button>
+    <button id="recover-layout" type="button" class="btn">Restore Compact Layout</button>
+  </div>
   <div id="viewer" class="viewer">
     <iframe id="viewer-frame" title="3D model" referrerpolicy="no-referrer"></iframe>
   </div>

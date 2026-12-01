@@ -1,6 +1,5 @@
-/* The editor page: a view over the server's state; every number is solved
- * server-side. The DOM is rebuilt only when the set of parameters changes, so
- * a broadcast cannot replace the input being edited.
+/* The editor page renders the server's design and pose. Rebuild controls only
+ * when the model or the fields they represent change.
  */
 "use strict";
 
@@ -13,6 +12,8 @@ const el = (tag, cls, text) => {
 };
 const css = (name) => getComputedStyle(document.body).getPropertyValue(name).trim();
 const seriesColor = (i) => css(`--series-${(i % 8) + 1}`);
+const viewer = $("#viewer");
+const viewerFrame = $("#viewer-frame");
 
 let ws = null;
 let state = null;
@@ -23,6 +24,9 @@ let chart = null;
 let fitData = null;        // the catalogue + curves, sent once on connect
 let fitCanvases = [];      // the four panels, rebuilt with the board
 const poseRows = new Map();
+let pitchFields = null;
+let poseLibrary = null;
+const panels = new Map();
 
 /* ── connection ─────────────────────────────────────────────────────────── */
 
@@ -31,17 +35,21 @@ function connect() {
   ws.onopen = () => send({ type: "hello" });
   ws.onmessage = (e) => {
     const msg = JSON.parse(e.data);
-    if (msg.type === "pose") applyPose(msg.joints);
-    else onState(msg);
+    if (msg.type === "pose") {
+      if (state && msg.pose_revision === state.pose_revision) applyPose(msg);
+    } else {
+      onState(msg);
+    }
   };
   ws.onclose = () => {
+    pending.clear();
     setStatus({ text: "Disconnected — is the server still running?", kind: "error" });
     setTimeout(connect, 1500);
   };
 }
 const send = (msg) => ws && ws.readyState === 1 && ws.send(JSON.stringify(msg));
 setInterval(() => {
-  if (!document.hidden && state?.joints?.some((j) => j.continuous)) {
+  if (!document.hidden && (state?.torso_pitch || state?.joints?.some((j) => j.continuous))) {
     send({ type: "get_pose" });
   }
 }, 250);
@@ -55,26 +63,43 @@ function sendCoalesced(id, msg) {
   flushQueued = true;
   requestAnimationFrame(() => {
     flushQueued = false;
-    for (const m of pending.values()) send(m);
-    pending.clear();
+    flushEdits();
   });
+}
+
+function flushEdits() {
+  for (const msg of pending.values()) send(msg);
+  pending.clear();
+}
+
+function discardPoseEdits(match = () => true) {
+  for (const [id, msg] of pending) {
+    if ("pose_revision" in msg && match(msg)) pending.delete(id);
+  }
+}
+
+function poseMessage(type, values = {}) {
+  return { type, ...values, pose_revision: state.pose_revision };
+}
+
+function selectDesign(msg) {
+  discardPoseEdits();
+  flushEdits();
+  send(msg);
 }
 
 /* ── state → screen ─────────────────────────────────────────────────────── */
 
 function onState(s) {
+  const poseChanged = state?.pose_revision !== s.pose_revision;
+  if (poseChanged) discardPoseEdits();
   state = s;
   if (s.fits && !s.fits.error) fitData = s.fits;
   $("#viser").href = s.viser_url;
-  const frame = $("#viewer-frame");
-  if (frame.dataset.src !== s.viser_url) {
-    frame.dataset.src = s.viser_url;
-    if (!$("#viewer").hidden) frame.src = s.viser_url;
-  } else if (!$("#viewer").hidden && !frame.src) {
-    frame.src = s.viser_url;
-  }
+  renderViewer();
   renderRobots(s);
   setStatus(s.status);
+  renderPayload(s);
 
   $("#unsupported").hidden = !s.unsupported;
   $("#board").hidden = !!s.unsupported;
@@ -88,6 +113,10 @@ function onState(s) {
     s.groups.map((g) => [g.title, g.params.map((p) => p.key)]),
     (s.joints || []).map((j) => [j.name, j.continuous, j.lo, j.hi, j.velocity_limit]),
     !!s.simulate,
+    !!s.torso_pitch,
+    !!s.has_standing_pose,
+    s.sensors,
+    !!fitData?.points,
     s.densityGroup.map((p) => p.key),
     (s.motors.classes || []).map((c) => c.cls),
   ]);
@@ -95,7 +124,7 @@ function onState(s) {
     signature = sig;
     buildBoard(s);
   }
-  applyValues(s);
+  applyValues(s, poseChanged);
   drawFits(s.design_fits || []);
 }
 
@@ -111,7 +140,7 @@ function renderRobots(s) {
     nav.dataset.list = s.robots.join(",");
     nav.replaceChildren(...s.robots.map((r) => {
       const b = el("button", null, r.replace(/_/g, " "));
-      b.onclick = () => send({ type: "select_robot", robot: r });
+      b.onclick = () => selectDesign({ type: "select_robot", robot: r });
       b.dataset.robot = r;
       return b;
     }));
@@ -139,17 +168,53 @@ function card(title, wide) {
 function buildBoard(s) {
   inputs.clear();
   poseRows.clear();
+  panels.clear();
   motorRows = new Map();
   chart = null;
+  fitCanvases = [];
   const board = $("#board");
   board.replaceChildren();
+  const pose = managedPanel("pose", board);
+  buildPose(s, pose);
+  const simulation = managedPanel("simulation", board);
+  buildSimulation(s, simulation);
+  const structure = managedPanel("structure", board, true);
+  const motors = managedPanel("motors", board, true);
+  const material = managedPanel("material", board, true);
+  const contact = managedPanel("contact", board, true);
+  managedPanel("debug", board).append(reportCard());
 
-  board.append(reportCard());
-  if (s.joints && s.joints.length) board.append(poseCard(s));
-  if (fitData && fitData.points) board.append(fitsCard());
-  if (s.motors.classes && s.motors.classes.length) board.append(actuatorCard(s));
-  if (s.densityGroup.length || Object.keys(s.densities.derived).length) board.append(densityCard(s));
-  for (const g of s.groups) board.append(groupCard(g));
+  if (fitData?.points) motors.append(fitsCard());
+  if (s.motors.classes?.length) motors.append(actuatorCard(s));
+  if (s.densityGroup.length || Object.keys(s.densities.derived).length) {
+    material.append(densityCard(s));
+  }
+  const [sensorCard, sensorBody] = card("Model sensors");
+  if (s.sensors.length) {
+    const list = el("ul", "sensor-list");
+    for (const sensor of s.sensors) {
+      list.append(el("li", null, sensor.name + " · " + sensor.size));
+    }
+    sensorBody.append(list);
+  } else {
+    sensorBody.append(el("p", "hint", "No sensors in the loaded model."));
+  }
+  contact.append(sensorCard);
+
+  for (const group of s.groups) {
+    const contactParams = group.params.filter((p) =>
+      /(?:^|_)(sensor|contact|solref|solimp|condim|friction)(?:_|$)/i.test(p.key));
+    const otherParams = group.params.filter((p) => !contactParams.includes(p));
+    if (contactParams.length) {
+      contact.append(groupCard({ title: "Contact parameters", params: contactParams }));
+    }
+    if (otherParams.length) {
+      const target = group.title === "Motor Classes" ? motors
+        : ["Link Lengths", "Switches"].includes(group.title) ? structure : material;
+      target.append(groupCard({ ...group, params: otherParams }));
+    }
+  }
+  applyLayout();
 }
 
 function groupCard(g) {
@@ -449,104 +514,296 @@ function densityCard(s) {
   return node;
 }
 
-/* ── report card ────────────────────────────────────────────────────────── */
+/* ── pose editor ────────────────────────────────────────────────────────── */
 
-/* Pose controls: joint sliders, simulate toggle, pose reset. */
-function poseCard(s) {
-  const [node, body] = card("Pose", true);
+const LEGS = [
+  ["fl", "Front left"], ["fr", "Front right"],
+  ["rl", "Rear left"], ["rr", "Rear right"],
+];
 
-  const row = el("div", "pose-actions");
-  const sim = el("button", "btn", s.simulate ? "Stop physics" : "Simulate");
-  sim.id = "simulate";
-  sim.ariaPressed = String(!!s.simulate);
-  sim.onclick = () => send({ type: "simulate", on: !state.simulate });
-  const rst = el("button", "btn", "Reset pose");
-  rst.onclick = () => send({ type: "reset_pose" });
-  row.append(sim, rst);
-  if (s.joints.some((j) => j.continuous)) {
-    const stop = el("button", "btn", "Stop wheel preview");
-    stop.onclick = () => send({ type: "stop_preview" });
-    row.append(stop);
+function buildPose(s, body) {
+  pitchFields = null;
+  poseLibrary = null;
+  if (!s.joints.length && !s.torso_pitch && !s.keyframes.length) {
+    body.append(el("p", "hint", "Load or generate a model to edit its pose."));
+    return;
   }
+  const row = el("div", "pose-actions");
+  const rst = el("button", "btn", "Reset pose");
+  rst.dataset.poseAction = "always";
+  rst.onclick = () => replacePose("reset_pose");
+  row.append(rst);
   if (s.has_standing_pose) {
     const zero = el("button", "btn", "Zero pose");
-    zero.disabled = !!s.simulate;
-    zero.onclick = () => send({ type: "reset_pose", zero: true });
+    zero.dataset.poseAction = "paused";
+    zero.onclick = () => replacePose("reset_pose", { zero: true });
     row.append(zero);
   }
+  const save = el("button", "btn", "Save Pose");
+  save.onclick = () => {
+    const name = prompt("Name this pose:", "")?.trim();
+    if (!name) return;
+    const overwrite = state.saved_poses.includes(name);
+    if (overwrite && !confirm('Replace saved pose "' + name + '"?')) return;
+    flushEdits();
+    send(poseMessage("save_pose", { name, overwrite }));
+  };
+  row.append(save);
+  const select = el("select");
+  select.id = "pose-source";
+  select.setAttribute("aria-label", "Pose to load");
+  const selectField = el("div", "field inline");
+  selectField.append(select);
+  const load = el("button", "btn", "Load Pose");
+  load.onclick = () => {
+    const [source, name] = JSON.parse(select.value);
+    replacePose("load_pose", { source, name });
+  };
+  row.append(selectField, load);
+  const error = el("p", "hint pose-error");
+  poseLibrary = { save, select, load, error };
   body.append(row);
-  if (s.has_standing_pose) {
-    body.append(el("p", "hint", "Reset pose restores standing; Zero pose shows mechanical zero."));
-  }
-  body.append(el("p", "hint", s.simulate
-    ? "Physics owns the pose while it runs; the sliders resume when you stop."
-    : "Drag a joint to pose the robot. Nothing here changes the design."));
+  body.append(error);
+  if (s.simulate) body.append(el("p", "hint", "Stop physics to edit or save the pose."));
+  if (s.torso_pitch) body.append(buildPitch());
 
+  const joints = s.joints.filter((j) => !j.continuous);
+  const legs = el("div", "pose-legs");
+  const grouped = new Set();
+  for (const [prefix, label] of LEGS) {
+    const members = joints.filter((j) =>
+      j.name.startsWith(prefix + "_") && /_j[123]$/.test(j.name));
+    if (!members.length) continue;
+    const field = el("fieldset", "leg-field");
+    field.append(el("legend", null, label),
+      jointGrid(members, (j) => j.name.slice(-2).toUpperCase()));
+    legs.append(field);
+    members.forEach((j) => grouped.add(j));
+  }
+  if (legs.children.length) body.append(el("h3", "pose-section", "Leg Joints"), legs);
+  const other = joints.filter((j) => !grouped.has(j));
+  if (other.length) {
+    body.append(el("h3", "pose-section", grouped.size ? "Other joints" : "Joint positions"),
+      jointGrid(other));
+  }
+}
+
+function replacePose(type, values) {
+  discardPoseEdits();
+  flushEdits();
+  send(poseMessage(type, values));
+}
+
+function buildPitch() {
+  const field = el("fieldset", "pitch-field");
+  field.append(el("legend", null, "Torso Pitch"));
+  const controls = el("div", "pitch-controls");
+  const slider = el("input");
+  const number = el("input");
+  slider.type = "range";
+  slider.id = "pitch-slider";
+  slider.setAttribute("aria-label", "Torso Pitch slider");
+  number.type = "number";
+  number.id = "pitch-degrees";
+  for (const input of [slider, number]) {
+    input.min = "-180";
+    input.max = "180";
+    input.step = "0.5";
+  }
+  const emit = (degrees) =>
+    sendCoalesced("torso-pitch", poseMessage("set_torso_pitch", { degrees }));
+  slider.oninput = () => {
+    number.setCustomValidity("");
+    number.value = slider.value;
+    emit(slider.valueAsNumber);
+  };
+  const commit = () => {
+    const value = number.valueAsNumber;
+    if (!Number.isFinite(value) || Math.abs(value) > 180) {
+      number.setCustomValidity("Enter a pitch from −180° to +180°.");
+      number.reportValidity();
+      return;
+    }
+    number.setCustomValidity("");
+    const degrees = Math.sign(value) * Math.round(Math.abs(value) * 2) / 2;
+    number.value = slider.value = String(degrees);
+    emit(degrees);
+  };
+  number.oninput = () => number.setCustomValidity("");
+  number.onchange = commit;
+  number.onkeydown = (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      commit();
+    }
+  };
+  const reset = el("button", "btn", "Pitch Reset");
+  reset.onclick = () => {
+    discardPoseEdits((msg) => msg.type === "set_torso_pitch");
+    flushEdits();
+    send(poseMessage("reset_pitch"));
+  };
+  const label = el("label", "field inline");
+  label.htmlFor = number.id;
+  label.append(el("span", null, "Pitch (°)"), number);
+  controls.append(slider, label, reset);
+  const hint = el("p", "hint");
+  field.append(controls, hint);
+  pitchFields = { slider, number, reset, hint };
+  return field;
+}
+
+function buildSimulation(s, body) {
+  const sim = el("button", "btn", s.simulate ? "Stop physics" : "Simulate");
+  sim.id = "simulate";
+  sim.dataset.poseAction = "always";
+  sim.ariaPressed = String(!!s.simulate);
+  sim.onclick = () => {
+    flushEdits();
+    send(poseMessage("simulate", { on: !state.simulate }));
+  };
+  if (!s.joints.length && !s.torso_pitch) sim.disabled = true;
+  const row = el("div", "pose-actions");
+  row.append(sim);
+  const wheels = s.joints.filter((j) => j.continuous);
+  if (wheels.length) {
+    const stop = el("button", "btn", "Stop wheel preview");
+    stop.dataset.poseAction = "paused";
+    stop.onclick = () => {
+      discardPoseEdits((msg) => msg.type === "set_preview_velocity");
+      send(poseMessage("stop_preview"));
+    };
+    row.append(stop);
+  }
+  body.append(row);
+  if (wheels.length) {
+    body.append(el("h3", "pose-section", "Wheel speed preview"), jointGrid(wheels));
+  }
+}
+
+function jointGrid(joints, name = (j) => j.name) {
   const grid = el("div", "pose-grid");
-  for (const j of s.joints) {
-    const wrap = el("label", "pose-joint");
-    const head = el("span", "pose-name", j.name);
+  for (const j of joints) {
+    const wrap = el(j.continuous ? "div" : "label", "pose-joint");
+    const head = el("span", "pose-name", name(j));
     const out = el("output", "pose-val", j.value.toFixed(3));
     head.append(out);
-    const r = document.createElement("input");
+    const r = el("input");
+    r.type = "range";
+    r.setAttribute("aria-label", j.name);
     if (j.continuous) {
-      r.type = "range";
       r.min = String(-(j.velocity_limit || 0));
       r.max = String(j.velocity_limit || 0);
       r.step = "0.1";
       r.value = String(j.preview_velocity || 0);
-      r.disabled = !!s.simulate || !j.velocity_limit;
       const speed = el("output", "pose-val");
       const zero = el("button", "btn", "Stop");
       zero.type = "button";
-      zero.disabled = !!s.simulate;
-      zero.onclick = () => send({ type: "set_preview_velocity", joint: j.name, velocity: 0 });
-      r.oninput = () => {
-        speed.textContent = `${Number(r.value).toFixed(1)} rad/s · preview`;
-        sendCoalesced(`preview:${j.name}`,
-          { type: "set_preview_velocity", joint: j.name, velocity: Number(r.value) });
+      zero.dataset.poseAction = "paused";
+      const id = "preview:" + j.name;
+      zero.onclick = () => {
+        pending.delete(id);
+        send(poseMessage("set_preview_velocity", { joint: j.name, velocity: 0 }));
       };
-      poseRows.set(j.name, { input: r, out, speed, continuous: true });
-      wrap.append(head, el("span", "hint", "Continuous hinge · kinematic preview"), r, speed, zero);
+      r.oninput = () => {
+        speed.textContent = Number(r.value).toFixed(1) + " rad/s · preview";
+        sendCoalesced(id, poseMessage("set_preview_velocity", {
+          joint: j.name, velocity: Number(r.value),
+        }));
+      };
+      poseRows.set(j.name, { input: r, out, speed });
+      wrap.append(head, r, speed, zero);
       grid.append(wrap);
       continue;
     }
-    r.type = "range";
     r.min = String(j.lo);
     r.max = String(j.hi);
     r.step = String(Math.max(1e-4, (j.hi - j.lo) / 200));
     r.value = String(j.value);
-    r.disabled = !!s.simulate;
     r.oninput = () => {
       out.textContent = Number(r.value).toFixed(3);
-      // One message per frame.
-      sendCoalesced(`joint:${j.qadr}`,
-        { type: "set_joint", qadr: j.qadr, value: Number(r.value) });
+      sendCoalesced("joint:" + j.qadr,
+        poseMessage("set_joint", { qadr: j.qadr, value: Number(r.value) }));
     };
     wrap.append(head, r);
-    poseRows.set(j.name, { input: r, out, continuous: false });
+    poseRows.set(j.name, { input: r, out });
     grid.append(wrap);
   }
-  body.append(grid);
-  return node;
+  return grid;
 }
 
-function applyPose(joints) {
-  if (state) state.joints = joints;
-  for (const j of joints || []) {
+function applyPose(s, force = false) {
+  state.joints = s.joints;
+  state.torso_pitch = s.torso_pitch;
+  const active = document.activeElement;
+  if (pitchFields) {
+    const { slider, number, reset, hint } = pitchFields;
+    const degrees = s.torso_pitch?.degrees;
+    const usable = Number.isFinite(degrees);
+    const disabled = !!state.simulate || !!state.building || !usable;
+    slider.disabled = number.disabled = reset.disabled = disabled;
+    hint.textContent = usable ? "Positive pitch lowers the nose."
+      : "Pitch is undefined at this orientation. Reset or load a pose.";
+    if (force || (active !== number && active !== slider)) {
+      number.setCustomValidity("");
+      number.value = usable ? String(Math.round(degrees * 1e6) / 1e6) : "";
+      slider.value = usable ? String(degrees) : "0";
+    }
+  }
+  for (const j of s.joints || []) {
     const row = poseRows.get(j.name);
     if (!row) continue;
-    if (row.continuous) {
+    row.input.disabled = !!state.simulate || !!state.building
+      || (j.continuous && !j.velocity_limit);
+    const updateInput = force || row.input !== active;
+    if (j.continuous) {
       const phase = ((j.value % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
       row.out.textContent = `${phase.toFixed(3)} rad · ${(j.value / (2 * Math.PI)).toFixed(2)} turns`;
-      row.speed.textContent = `${(j.preview_velocity || 0).toFixed(1)} rad/s · preview`;
-      if (row.input !== document.activeElement) row.input.value = String(j.preview_velocity || 0);
-    } else {
+      if (updateInput) {
+        row.speed.textContent = (j.preview_velocity || 0).toFixed(1) + " rad/s · preview";
+        row.input.value = String(j.preview_velocity || 0);
+      }
+    } else if (updateInput) {
       row.out.textContent = j.value.toFixed(3);
-      if (row.input !== document.activeElement) row.input.value = String(j.value);
+      row.input.value = String(j.value);
     }
   }
 }
+
+function applyPoseActions(s) {
+  for (const button of document.querySelectorAll("[data-pose-action]")) {
+    button.disabled = !!s.building || (s.simulate && button.dataset.poseAction === "paused");
+    if (button.id === "simulate" && !s.joints.length && !s.torso_pitch) button.disabled = true;
+  }
+  if (!poseLibrary) return;
+  const { save, select, load, error } = poseLibrary;
+  const options = JSON.stringify([s.keyframes, s.saved_poses]);
+  if (select.dataset.options !== options) {
+    const selected = select.value;
+    select.dataset.options = options;
+    select.replaceChildren();
+    for (const [source, label, names] of [
+      ["keyframe", "Model keyframes", s.keyframes],
+      ["saved", "Saved poses", s.saved_poses],
+    ]) {
+      if (!names.length) continue;
+      const group = el("optgroup");
+      group.label = label;
+      group.append(...names.map((name) => new Option(name, JSON.stringify([source, name]))));
+      select.append(group);
+    }
+    if (Array.from(select.options).some((option) => option.value === selected)) {
+      select.value = selected;
+    }
+  }
+  const paused = !s.simulate && !s.building;
+  save.disabled = !paused || !s.can_save_pose;
+  select.disabled = load.disabled = !paused || !select.options.length;
+  error.hidden = !s.pose_file_error;
+  error.textContent = s.pose_file_error || "";
+}
+
+/* ── feasibility report ─────────────────────────────────────────────────── */
 
 function reportCard() {
   const [node, body] = card("Feasibility report", true);
@@ -669,8 +926,9 @@ function renderReport(r) {
   body.append(det);
 }
 
-function applyValues(s) {
-  applyPose(s.joints);
+function applyValues(s, poseChanged) {
+  applyPose(s, poseChanged);
+  applyPoseActions(s);
   const active = document.activeElement;
   for (const g of [...s.groups.map((x) => x.params), s.densityGroup].flat()) {
     const ref = inputs.get(g.key);
@@ -786,6 +1044,7 @@ function draw(hoverX) {
   const { canvas, ctx, data } = chart;
   const dpr = window.devicePixelRatio || 1;
   const W = canvas.clientWidth, H = 210;
+  if (!W) return;
   canvas.width = W * dpr; canvas.height = H * dpr;
   canvas.style.height = `${H}px`;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -886,38 +1145,215 @@ function hover(e) {
   draw(X(omega));
 }
 
-window.addEventListener("resize", () => draw());
-matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => draw());
+function redrawCharts() {
+  draw();
+  drawFits(state?.design_fits || []);
+}
+
+window.addEventListener("resize", redrawCharts);
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", redrawCharts);
 
 /* ── controls ───────────────────────────────────────────────────────────── */
 
-$("#folder").onchange = (e) => send({ type: "select_folder", folder: e.target.value });
-$("#refresh").onclick = () => send({ type: "refresh_folders" });
-$("#generate").onclick = () => send({ type: "generate" });
-$("#new").onclick = () => send({ type: "new_from_defaults" });
-$("#reset").onclick = () => send({ type: "reset_defaults" });
+$("#folder").onchange = (e) => selectDesign({ type: "select_folder", folder: e.target.value });
+$("#refresh").onclick = () => selectDesign({ type: "refresh_folders" });
+$("#generate").onclick = () => selectDesign({ type: "generate" });
+$("#new").onclick = () => selectDesign({ type: "new_from_defaults" });
+$("#reset").onclick = () => {
+  pending.clear();
+  send({ type: "reset_defaults" });
+};
 /* Save builds this design into its own folder; Generate reuses the live one. */
 $("#save").onclick = () => {
   const name = prompt("Save this design as:", suggestName());
-  if (name) send({ type: "save_as", name });
+  if (name) selectDesign({ type: "save_as", name });
 };
 
 function suggestName() {
   const n = (state && state.robot) || "design";
   return `${n}-${new Date().toISOString().slice(0, 10)}`;
 }
-/* The 3D pane: on by default, remembered per browser. */
-function setViewer(show) {
-  const box = $("#viewer");
-  box.hidden = !show;
-  $("#shell").classList.toggle("no-viewer", !show);
-  $("#embed").ariaPressed = String(show);
-  const frame = $("#viewer-frame");
-  if (show && !frame.src) frame.src = frame.dataset.src || "";
-  try { localStorage.setItem("draft.viewer", show ? "1" : "0"); } catch { /* private mode */ }
-  draw();
+
+/* ── panel layout ───────────────────────────────────────────────────────── */
+
+const PANEL_TITLES = {
+  viewer: "3D Viewport",
+  structure: "Robot Structure",
+  pose: "Pose Editor",
+  motors: "Motor Configuration",
+  material: "Material / Geometry",
+  contact: "Sensor / Contact",
+  simulation: "Simulation Settings",
+  debug: "Console / Debug",
+};
+const LAYOUT_KEY = "draft.layout.v1";
+const viewMenu = $("#view-menu");
+const recovery = $("#layout-recovery");
+const modeButtons = viewMenu.querySelectorAll("[data-mode]");
+const viewToggles = new Map();
+const layout = loadLayout();
+
+function defaultLayout(mode) {
+  return Object.fromEntries(Object.keys(PANEL_TITLES).map((id) => [id, {
+    visible: mode === "full" || id === "viewer" || id === "pose",
+    collapsed: false,
+  }]));
 }
-$("#embed").onclick = () => setViewer($("#viewer").hidden);
+
+function loadLayout() {
+  const current = { mode: "compact", compact: defaultLayout("compact"), full: defaultLayout("full") };
+  try {
+    const saved = JSON.parse(localStorage.getItem(LAYOUT_KEY));
+    if (saved?.mode === "full") current.mode = "full";
+    for (const mode of ["compact", "full"]) {
+      for (const [id, panel] of Object.entries(current[mode])) {
+        const entry = saved?.[mode]?.[id];
+        if (typeof entry?.visible === "boolean") panel.visible = entry.visible;
+        if (typeof entry?.collapsed === "boolean") panel.collapsed = entry.collapsed;
+      }
+    }
+  } catch { /* A fresh layout also works without local storage. */ }
+  return current;
+}
+
+function saveLayout() {
+  try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(layout)); } catch { /* private mode */ }
+  applyLayout();
+}
+
+function setPanelVisible(id, visible) {
+  layout[layout.mode][id].visible = visible;
+  saveLayout();
+}
+
+function renderViewer() {
+  if (viewer.hidden) return;
+  const url = state?.viser_url;
+  if (url && viewerFrame.getAttribute("src") !== url) viewerFrame.src = url;
+  if (!viewerFrame.isConnected) viewer.append(viewerFrame);
+}
+
+function restoreCompactLayout() {
+  layout.mode = "compact";
+  layout.compact = defaultLayout("compact");
+  saveLayout();
+}
+
+function focusPosePanel() {
+  const heading = panels.get("pose")?.toggle;
+  (heading || viewMenu.querySelector("summary")).focus();
+}
+
+function managedPanel(id, board, groups = false) {
+  const title = PANEL_TITLES[id];
+  const [node, body] = card(title);
+  node.classList.add("panel");
+  node.dataset.panel = id;
+  if (groups) body.classList.add("panel-groups");
+  body.id = "panel-" + id;
+  const heading = node.querySelector("h2");
+  const header = el("div", "panel-heading");
+  const toggle = el("button", "panel-title", title);
+  toggle.setAttribute("aria-controls", body.id);
+  toggle.onclick = () => {
+    const panel = layout[layout.mode][id];
+    panel.collapsed = !panel.collapsed;
+    saveLayout();
+  };
+  const hide = el("button", "btn", "Hide");
+  hide.setAttribute("aria-label", "Hide " + title);
+  hide.onclick = () => {
+    setPanelVisible(id, false);
+    (recovery.hidden ? viewMenu.querySelector("summary") : $("#show-pose")).focus();
+  };
+  heading.replaceChildren(toggle);
+  heading.replaceWith(header);
+  header.append(heading, hide);
+  panels.set(id, { node, body, toggle });
+  board.append(node);
+  return body;
+}
+
+function applyLayout() {
+  const mode = layout[layout.mode];
+  for (const [id, panel] of panels) {
+    panel.node.hidden = !mode[id].visible;
+    panel.body.hidden = mode[id].collapsed;
+    panel.toggle.ariaExpanded = String(!mode[id].collapsed);
+  }
+  for (const [id, toggle] of viewToggles) toggle.checked = mode[id].visible;
+  for (const button of modeButtons) button.ariaPressed = String(button.dataset.mode === layout.mode);
+
+  const show = mode.viewer.visible;
+  const editorHidden = Object.entries(mode).every(([id, panel]) => id === "viewer" || !panel.visible);
+  recovery.hidden = !editorHidden;
+  if (!show && viewerFrame.isConnected) {
+    viewerFrame.remove();
+    viewerFrame.removeAttribute("src");
+  }
+  viewer.hidden = !show;
+  const shell = $("#shell");
+  shell.dataset.mode = layout.mode;
+  shell.classList.toggle("no-viewer", !show);
+  shell.classList.toggle("no-editor-panels", editorHidden);
+  $("#embed").ariaPressed = String(show);
+  renderViewer();
+  redrawCharts();
+}
+
+for (const [id, title] of Object.entries(PANEL_TITLES)) {
+  const label = el("label", "view-toggle");
+  const toggle = el("input");
+  toggle.type = "checkbox";
+  toggle.onchange = () => setPanelVisible(id, toggle.checked);
+  viewToggles.set(id, toggle);
+  label.append(toggle, el("span", null, title));
+  $("#panel-toggles").append(label);
+}
+for (const button of modeButtons) {
+  button.onclick = () => {
+    layout.mode = button.dataset.mode;
+    saveLayout();
+  };
+}
+$("#embed").onclick = () => setPanelVisible("viewer", !layout[layout.mode].viewer.visible);
+$("#restore-compact").onclick = restoreCompactLayout;
+$("#show-pose").onclick = () => {
+  layout[layout.mode].pose.collapsed = false;
+  setPanelVisible("pose", true);
+  focusPosePanel();
+};
+$("#recover-layout").onclick = () => {
+  restoreCompactLayout();
+  focusPosePanel();
+};
+document.addEventListener("click", (e) => {
+  if (!viewMenu.contains(e.target)) viewMenu.open = false;
+});
+viewMenu.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && viewMenu.open) {
+    viewMenu.open = false;
+    viewMenu.querySelector("summary").focus();
+  }
+});
+
+function renderPayload(s) {
+  const mass = s.top_payload?.mass_kg;
+  const supported = Number.isFinite(mass);
+  $("#top-payload-row").hidden = !supported;
+  const input = $("#top-payload");
+  input.checked = supported && mass > 0;
+  input.disabled = !supported || s.simulate || s.building || s.top_payload.pending;
+  $("#payload-mass").textContent = mass > 0 ? String(mass) + " kg" : "Unloaded";
+}
+
+$("#top-payload").onchange = (e) => {
+  const enabled = e.target.checked;
+  e.target.checked = state.top_payload.mass_kg > 0;
+  e.target.disabled = true;
+  flushEdits();
+  send(poseMessage("set_top_payload", { enabled }));
+};
 
 /* The bar wraps, so measure its height for the split pane. */
 function measureBar() {
@@ -927,8 +1363,5 @@ function measureBar() {
 window.addEventListener("resize", measureBar);
 measureBar();
 
-let showViewer = true;
-try { showViewer = localStorage.getItem("draft.viewer") !== "0"; } catch { /* private mode */ }
-setViewer(showViewer);
-
+applyLayout();
 connect();

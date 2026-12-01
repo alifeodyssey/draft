@@ -11,6 +11,7 @@ import json
 import math
 import mimetypes
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import websockets
@@ -22,8 +23,8 @@ from draft.paths import repo_root
 _REPO_ROOT = repo_root()
 from draft.trends import motor_solve
 from draft.editor.core.schema import ParamKind
-from draft.editor.core.session import EditorSession
-from draft.editor.core import fits
+from draft.editor.core.session import EditorSession, FeasibilitySummary, build_robot, publish_build
+from draft.editor.core import fits, poses
 from draft.editor.shared import discover_robot_types
 from draft.editor.viewer import Viewer3D
 
@@ -35,6 +36,10 @@ REGEN_DEBOUNCE = 0.6
 
 #: Points along the speed axis of the torque–speed plot.
 _PLOT_SAMPLES = 72
+_POSE_ACTIONS = frozenset({
+    "set_joint", "set_torso_pitch", "reset_pitch", "set_preview_velocity", "stop_preview",
+    "save_pose", "load_pose", "reset_pose", "simulate", "set_top_payload",
+})
 
 
 def _finite(x) -> float | None:
@@ -70,6 +75,9 @@ class WebEditor:
         self._clients: set[ServerConnection] = set()
         self._regen_task: asyncio.Task | None = None
         self._lock = asyncio.Lock()
+        self._loaded_mjcf: Path | None = None
+        self._pose_revision = 0
+        self._building = False
 
     # ── sessions ──────────────────────────────────────────────────────────────
 
@@ -193,6 +201,17 @@ class WebEditor:
             return base
         # One solve feeds both the actuator table and the trend panels.
         motors = self._motors_json()
+        model = self.viewer.model_info()
+        folder = self._loaded_folder()
+        saved, pose_error = [], None
+        if folder is not None:
+            try:
+                saved = sorted(poses.read(folder), key=str.casefold)
+            except ValueError as exc:
+                pose_error = str(exc)
+        payload = None
+        if folder is not None and "payload_mass_kg" in s.schema.specs:
+            payload = {"mass_kg": model["payload_mass"], "pending": self._regen_task is not None}
         base.update({
             "folders": s.folders.names,
             "folder": s.folders.selected,
@@ -205,10 +224,15 @@ class WebEditor:
             # The static catalogue and curves are sent once, on connect.
             "design_fits": fits.design_points(motors),
             "densities": self._densities_json(),
-            # The model's joints and whether physics is running.
-            "joints": self.viewer.joints(),
-            "simulate": self.viewer.simulate,
-            "has_standing_pose": self.viewer.has_standing_pose,
+            **self._pose_state(),
+            "has_standing_pose": "standing" in model["keyframes"],
+            "keyframes": model["keyframes"],
+            "sensors": model["sensors"],
+            "saved_poses": saved,
+            "pose_file_error": pose_error,
+            "can_save_pose": bool(folder is not None and model["can_save_pose"] and not pose_error),
+            "top_payload": payload,
+            "building": self._building,
             "preset": self.configs[self.robot].preset_name,
             "report": self.report,
         })
@@ -229,7 +253,10 @@ class WebEditor:
     async def broadcast(self) -> None:
         if not self._clients:
             return
-        payload = json.dumps(self._safe_state())
+        await self._broadcast_data(self._safe_state())
+
+    async def _broadcast_data(self, data: dict) -> None:
+        payload = json.dumps(data)
         await asyncio.gather(*(c.send(payload) for c in list(self._clients)),
                              return_exceptions=True)
 
@@ -239,7 +266,19 @@ class WebEditor:
     # ── actions ───────────────────────────────────────────────────────────────
 
     async def handle(self, msg: dict) -> None:
+        if msg.get("type") == "get_pose":
+            await self._broadcast_data({"type": "pose", **self._pose_state()})
+            return
+        # Serialize selections and all writes alongside the debounced generator.
+        async with self._lock:
+            await self._handle(msg)
+
+    async def _handle(self, msg: dict) -> None:
         kind = msg.get("type")
+        if kind in _POSE_ACTIONS and msg.get("pose_revision", self._pose_revision) != self._pose_revision:
+            if kind == "set_top_payload":
+                await self.broadcast()  # release the switch in a stale tab
+            return  # a drag or action queued against a pose that has been replaced
 
         if kind == "hello":
             pass
@@ -253,6 +292,7 @@ class WebEditor:
                 self._show_selected()
 
         elif kind == "select_folder":
+            self._cancel_regen()
             s = self.session
             s.folders.select(msg["folder"])
             s.load_selected_folder()
@@ -261,7 +301,11 @@ class WebEditor:
             self._show_selected()
 
         elif kind == "refresh_folders":
+            selected = self.session.folders.selected
             self.session.folders.refresh()
+            if self.session.folders.selected != selected:
+                self.session.load_selected_folder()
+                self._show_selected()
 
         elif kind == "patch":
             self.session.set(msg["key"], msg["value"])
@@ -274,11 +318,11 @@ class WebEditor:
             self._schedule_regen()
 
         elif kind == "new_from_defaults":
+            self._cancel_regen()
             s = self.session
             s.folders.new_folder()
             s.reset_to_defaults()
             self._set_status(f"New {self.robot} from defaults — generating…")
-            await self.broadcast()
             await self._generate()
             return
 
@@ -297,14 +341,50 @@ class WebEditor:
             if not name:
                 self._set_status("Saving needs a name.", "error")
             else:
-                self._set_status(f"Saving {name}…")
-                await self.broadcast()
-                out = await asyncio.to_thread(self.session.save_as, name)
-                self._set_status(f"Saved → {out.name}", "ok")
+                self._cancel_regen()
+                await self._generate(save_as=name)
+                return
 
         elif kind == "set_joint":
             # No broadcast: a drag sends one per frame.
             self.viewer.set_joint(int(msg["qadr"]), float(msg["value"]))
+            return
+
+        elif kind == "set_torso_pitch":
+            value = _finite(msg.get("degrees"))
+            if value is None:
+                raise ValueError("Enter a finite Torso Pitch angle in degrees.")
+            self.viewer.set_torso_pitch(value)
+            return
+
+        elif kind == "reset_pitch":
+            self.viewer.set_torso_pitch(0.0)
+            self._pose_revision += 1
+
+        elif kind == "save_pose":
+            folder = self._require_loaded_folder()
+            name = str(msg.get("name") or "").strip()
+            poses.save(folder, name, self.viewer.capture_pose(), overwrite=msg.get("overwrite") is True)
+            self._set_status(f"Saved pose: {name}", "ok")
+
+        elif kind == "load_pose":
+            name = str(msg.get("name") or "")
+            if msg.get("source") == "keyframe":
+                self.viewer.load_pose(keyframe=name)
+            elif msg.get("source") == "saved":
+                stored = poses.read(self._require_loaded_folder())
+                if name not in stored:
+                    raise ValueError(f'Unknown saved pose "{name}".')
+                self.viewer.load_pose(pose=stored[name])
+            else:
+                raise ValueError("Select a saved pose or keyframe.")
+            self._pose_revision += 1
+            self._set_status(f"Loaded pose: {name}", "ok")
+
+        elif kind == "set_top_payload":
+            if not isinstance(msg.get("enabled"), bool):
+                raise ValueError("Top Payload expects an on/off value.")
+            await self._set_top_payload(msg["enabled"])
             return
 
         elif kind == "set_preview_velocity":
@@ -313,19 +393,15 @@ class WebEditor:
         elif kind == "stop_preview":
             self.viewer.stop_preview()
 
-        elif kind == "get_pose":
-            payload = json.dumps({'type': 'pose', 'joints': self.viewer.joints()})
-            await asyncio.gather(*(c.send(payload) for c in list(self._clients)),
-                                 return_exceptions=True)
-            return
-
         elif kind == "simulate":
             self.viewer.set_simulate(bool(msg.get("on")))
+            self._pose_revision += 1
             self._set_status("Simulating." if self.viewer.simulate
                              else "Physics stopped; pose reset.")
 
         elif kind == "reset_pose":
             self.viewer.reset_pose(zero=bool(msg.get("zero", False)))
+            self._pose_revision += 1
             self._set_status("Pose reset.")
 
         elif kind == "view":
@@ -333,14 +409,44 @@ class WebEditor:
 
         await self.broadcast()
 
+    def _pose_state(self) -> dict:
+        return {**self.viewer.pose_state(), "pose_revision": self._pose_revision}
+
+    def _loaded_folder(self) -> Path | None:
+        mjcf = self.session.folders.mjcf()
+        if mjcf is not None and mjcf.resolve() == self._loaded_mjcf:
+            return self._loaded_mjcf.parent
+        return None
+
+    def _require_loaded_folder(self) -> Path:
+        folder = self._loaded_folder()
+        if folder is None:
+            raise ValueError("Load the selected design before using this action.")
+        return folder
+
+    def _mark_loaded(self, mjcf: Path) -> None:
+        self._loaded_mjcf = mjcf.resolve()
+        self._pose_revision += 1
+        self.viewer.set_status(f"Viewing: **{mjcf.parent.name}**")
+
+    def _clear_model(self) -> None:
+        self._loaded_mjcf = None
+        self._pose_revision += 1
+        self.viewer.clear_model()
+
     def _show_selected(self) -> None:
         try:
             mjcf = self.session.folders.mjcf()
         except Exception:
-            return          # `state()` reports why; the 3D tab just stays empty
-        if mjcf is not None:
-            self.viewer.load_model(mjcf)
-            self.viewer.set_status(f"Viewing: **{self.session.folders.selected}**")
+            mjcf = None   # state() reports why
+        if mjcf is None:
+            self._clear_model()
+        elif self.viewer.load_model(mjcf):
+            self._mark_loaded(mjcf)
+            self._set_report(FeasibilitySummary.read(mjcf.parent))
+        else:
+            self._clear_model()
+            self._set_status(f"Could not load the model in {mjcf.parent.name}.", "error")
 
     # ── generation ────────────────────────────────────────────────────────────
 
@@ -357,28 +463,82 @@ class WebEditor:
     async def _debounced(self) -> None:
         try:
             await asyncio.sleep(REGEN_DEBOUNCE)
+            async with self._lock:
+                # Cancel a waiting timer only. A running build owns its files
+                # until the worker has actually finished.
+                self._regen_task = None
+                await self._generate()
         except asyncio.CancelledError:
             return
-        await self._generate()
 
-    async def _generate(self) -> None:
-        """Build the current design, serialised (builds share an output folder)."""
-        async with self._lock:
-            s = self.session
-            self._set_status(f"Generating {self.robot}…")
+    def _set_report(self, report: FeasibilitySummary | None) -> None:
+        self.report = ({
+            "total_mass_kg": report.total_mass_kg, "mass_kg": report.mass_kg,
+            "checks": report.checks, "warnings": report.warnings,
+        } if report is not None else None)
+
+    async def _generate(self, *, save_as: str | None = None) -> None:
+        """Build the current design under the editor's lock."""
+        s = self.session
+        self._building = True
+        self._set_status(f"Saving {save_as}…" if save_as else f"Generating {self.robot}…", "busy")
+        try:
             await self.broadcast()
-            result = await asyncio.to_thread(s.generate)
+            result = await (asyncio.to_thread(s.generate) if save_as is None
+                            else asyncio.to_thread(s.build_named_design, save_as))
             if not result.ok:
                 self.report = {"refused": str(result.error)}
+                if self._loaded_folder() is None:
+                    self._clear_model()
                 self._set_status(f"Generation failed: {result.error}", "error")
+            elif not self.viewer.load_model(result.mjcf_path):
+                self._clear_model()
+                self._set_status(f"Could not load the model in {result.output_dir.name}.", "error")
             else:
-                r = result.report
-                self.report = ({"total_mass_kg": r.total_mass_kg, "mass_kg": r.mass_kg,
-                                "checks": r.checks, "warnings": r.warnings}
-                               if r is not None else None)
-                self.viewer.load_model(result.mjcf_path)
-                self.viewer.set_status(f"Viewing: **{result.output_dir.name}**")
-                self._set_status(f"Generated {result.output_dir.name}.", "ok")
+                self._mark_loaded(result.mjcf_path)
+                self._set_report(result.report)
+                action = "Saved" if save_as else "Generated"
+                self._set_status(f"{action} {result.output_dir.name}.", "ok")
+        finally:
+            self._building = False
+            await self.broadcast()
+
+    async def _set_top_payload(self, enabled: bool) -> None:
+        if self.viewer.simulate:
+            raise ValueError("Stop physics before changing the top payload.")
+        if self._regen_task is not None:
+            raise ValueError("Wait for the current parameter update before changing the top payload.")
+        s, folder = self.session, self._require_loaded_folder()
+        mass = self.viewer.model_info()["payload_mass"]
+        if enabled == (mass > 0):
+            await self.broadcast()
+            return
+        params = s.payload_params(enabled=enabled, current_mass=mass)
+        pose = self.viewer.capture_pose()
+        target = params["payload_mass_kg"]
+        self._building = True
+        self._set_status("Updating top payload…", "busy")
+        try:
+            await self.broadcast()
+            # The candidate lives inside this design so it is not a selectable
+            # design of its own. The active files are replaced only after checks.
+            with TemporaryDirectory(prefix=".payload-", dir=folder) as temporary:
+                staged = Path(temporary) / "model"
+                result = await asyncio.to_thread(build_robot, s.config, params, staged)
+                if not result.ok:
+                    raise ValueError(result.error)
+                candidate = await asyncio.to_thread(self.viewer.prepare_model, result.mjcf_path, pose=pose)
+                self.viewer.check_payload_candidate(candidate[0], target)
+                with publish_build(staged, folder):
+                    self.viewer.install_model(*candidate)
+            s.accept_payload(params)
+            self._mark_loaded(folder / s.config.mjcf_filename)
+            self._set_report(result.report)
+            self._set_status(f"Top payload on ({target:g} kg)." if enabled else "Top payload off.", "ok")
+        except (ValueError, OSError, RuntimeError) as exc:
+            self._set_status(f"Top payload could not be changed: {exc}", "error")
+        finally:
+            self._building = False
             await self.broadcast()
 
     # ── serving ───────────────────────────────────────────────────────────────

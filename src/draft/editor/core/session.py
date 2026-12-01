@@ -5,8 +5,12 @@ A session owns the design; a frontend owns widgets.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+import math
+import os
 from pathlib import Path
+import shutil
 from typing import Any
 
 import yaml
@@ -23,6 +27,8 @@ from draft.editor.shared import RobotTypeConfig, load_yaml, new_timestamped_dir,
 # Output YAMLs in a generated folder, not designs to load back in.
 # `*_inertial_properties.yaml` is prefixed by the root body's name.
 _NON_PARAMETER_YAML = frozenset({"parameters_resolved.yaml", "feasibility_report.yaml"})
+_PAYLOAD_MASS = "payload_mass_kg"
+_LAST_PAYLOAD_MASS = "_editor_last_payload_mass_kg"
 
 
 def is_parameter_yaml(path: Path) -> bool:
@@ -264,6 +270,35 @@ def build_robot(config: RobotTypeConfig, params: dict,
                           report=FeasibilitySummary.read(output_dir))
 
 
+@contextmanager
+def publish_build(staged: Path, destination: Path):
+    """Install generated files, rolling back if publishing or scene loading fails."""
+    backup = staged.parent / "previous"
+    installed: list[tuple[Path, Path | None]] = []
+    try:
+        for source in sorted(staged.rglob("*")):
+            if not source.is_file():
+                continue
+            relative = source.relative_to(staged)
+            target = destination / relative
+            old = None
+            if target.exists():
+                old = backup / relative
+                old.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(target, old)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(source, target)
+            installed.append((target, old))
+        yield
+    except BaseException:
+        for target, old in reversed(installed):
+            if old is None:
+                target.unlink()
+            else:
+                os.replace(old, target)
+        raise
+
+
 # ── Session ───────────────────────────────────────────────────────────────────
 
 class EditorSession:
@@ -344,7 +379,16 @@ class EditorSession:
             self.values[f'{cls}_motor'] = name
 
     def set(self, key: str, value: Any) -> None:
-        self.values[key] = self.schema.coerce(key, value)
+        value = self.schema.coerce(key, value)
+        if key == _PAYLOAD_MASS:
+            previous = self.values.get(key)
+            if not math.isfinite(value) or value < 0:
+                raise ValueError("Payload mass must be a finite, nonnegative number.")
+            if value > 0:
+                self.private[_LAST_PAYLOAD_MASS] = value
+            elif isinstance(previous, (int, float)) and math.isfinite(previous) and previous > 0:
+                self.private[_LAST_PAYLOAD_MASS] = previous
+        self.values[key] = value
         for cls in self.motors.classes:
             if key == f'{cls}_motor':
                 self.motors.set_catalog_name(cls, str(self.values[key]))
@@ -396,6 +440,21 @@ class EditorSession:
 
     # ── actions ───────────────────────────────────────────────────────────────
 
+    def payload_params(self, *, enabled: bool, current_mass: float) -> dict[str, Any]:
+        """Use the existing payload parameter and remember the last loaded weight."""
+        spec = self.schema.specs.get(_PAYLOAD_MASS)
+        if spec is None or not spec.editable:
+            raise ValueError("This design has no configurable top payload.")
+        for mass in (current_mass, self.private.get(_LAST_PAYLOAD_MASS), spec.default):
+            if isinstance(mass, (int, float)) and math.isfinite(mass) and mass > 0:
+                return {**self.collect(), _PAYLOAD_MASS: mass if enabled else 0.0,
+                        _LAST_PAYLOAD_MASS: mass}
+        raise ValueError("Set a positive payload mass in Material / Geometry first.")
+
+    def accept_payload(self, params: dict[str, Any]) -> None:
+        self.values[_PAYLOAD_MASS] = params[_PAYLOAD_MASS]
+        self.private[_LAST_PAYLOAD_MASS] = params[_LAST_PAYLOAD_MASS]
+
     def generate(self) -> GenerateResult:
         """Build the current design into the live folder."""
         output_dir = self.folders.ensure_selected()
@@ -404,6 +463,9 @@ class EditorSession:
         return result
 
     def save_as(self, name: str) -> Path:
+        return self.build_named_design(name).output_dir
+
+    def build_named_design(self, name: str) -> GenerateResult:
         """Build this design into its own named folder (unlike `generate`, which
         reuses the live one). Never touches the shipped `parameters.yaml`."""
         slug = "".join(c if (c.isalnum() or c in "-_") else "-"
@@ -413,4 +475,4 @@ class EditorSession:
         result = build_robot(self.config, self.collect(), out)
         self.folders.refresh()
         self.folders.select(out.name)
-        return result.output_dir if result.ok else out
+        return result

@@ -7,17 +7,49 @@ this class in the same process.
 
 from __future__ import annotations
 
+import math
 import threading
 import time
-import math
 from pathlib import Path
 from typing import Any
 
 import mujoco
+import numpy as np
 import viser
 from mjviser.scene import ViserMujocoScene
 
+from draft.editor.core import poses
 from draft.generation import mjcf_assets
+
+
+def _torso_quat_addr(model: mujoco.MjModel) -> int | None:
+    """The quaternion of torso_link's free joint starts after its xyz."""
+    bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "torso_link")
+    if bid < 0 or model.body_parentid[bid] != 0 or model.body_jntnum[bid] != 1:
+        return None
+    jid = model.body_jntadr[bid]
+    if model.jnt_type[jid] != mujoco.mjtJoint.mjJNT_FREE:
+        return None
+    return int(model.jnt_qposadr[jid]) + 3
+
+
+def _pitch_degrees(quat: np.ndarray) -> float | None:
+    """Extract the world +Y twist over the full circle, including either half-turn."""
+    w, y = quat[0], quat[2]
+    if math.hypot(w, y) < 1e-12:
+        return None  # a half-turn perpendicular to Y has no unique twist
+    angle = math.degrees(2 * math.atan2(y, w))
+    if abs(abs(angle) - 180) < 1e-10:
+        return math.copysign(180.0, angle)
+    if angle > 180:
+        return angle - 360
+    if angle < -180:
+        return angle + 360
+    return angle
+
+
+def _payload_body(model: mujoco.MjModel) -> int:
+    return mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "top_payload")
 
 
 class Viewer3D:
@@ -78,31 +110,114 @@ class Viewer3D:
         if not self._simulate:
             self.reset_pose()
 
+    def pose_state(self) -> dict:
+        """Read the joint angles and base orientation from one scene state."""
+        with self._scene_lock:
+            model, data = self._mj_model, self._mj_data
+            addr = None if model is None else _torso_quat_addr(model)
+            pitch = None if addr is None else {"degrees": _pitch_degrees(data.qpos[addr:addr + 4])}
+            return {
+                "joints": [{**j, "value": float(data.qpos[j["qadr"]]),
+                            "preview_velocity": self._preview_velocities.get(j["name"], 0.0)}
+                           for j in self._joints],
+                "torso_pitch": pitch,
+                "simulate": self._simulate,
+            }
+
     def joints(self) -> list[dict]:
         """The movable joints of the loaded model, with their current angles."""
-        out = []
+        return self.pose_state()["joints"]
+
+    def set_torso_pitch(self, degrees: float) -> None:
+        if not math.isfinite(degrees) or not -180 <= degrees <= 180:
+            raise ValueError("Torso Pitch must be between −180° and +180°.")
+        target = math.copysign(math.floor(2 * abs(degrees) + 0.5) / 2, degrees)
         with self._scene_lock:
-            for j in self._joints:
-                q = (float(self._mj_data.qpos[j["qadr"]])
-                     if self._mj_data is not None else 0.0)
-                out.append({**j, "value": q,
-                            "preview_velocity": getattr(self, '_preview_velocities', {}).get(
-                                j['name'], 0.0)})
-        return out
+            model, data = self._paused_model()
+            addr = _torso_quat_addr(model)
+            if addr is None:
+                raise ValueError("This model has no torso_link free joint.")
+            quat = data.qpos[addr:addr + 4]
+            current = _pitch_degrees(quat)
+            if current is None:
+                raise ValueError("Torso Pitch is undefined here. Reset the pose first.")
+            half_delta = math.radians(target - current) / 2
+            rotation = np.array([math.cos(half_delta), 0, math.sin(half_delta), 0])
+            updated = np.empty(4)
+            # Left multiplication applies the delta about world Y and preserves
+            # the orientation left over after factoring out that Y rotation.
+            mujoco.mju_mulQuat(updated, rotation, quat.copy())
+            # Both signs describe the same half-turn. Keep the slider endpoint
+            # that the user chose, also when the loaded quaternion was negated.
+            if abs(target) == 180 and updated[2] * target < 0:
+                updated *= -1
+            quat[:] = updated / np.linalg.norm(updated)
+            self._forward_pose()
+
+    def _paused_model(self) -> tuple[mujoco.MjModel, mujoco.MjData]:
+        """Caller holds the scene lock."""
+        if self._simulate:
+            raise ValueError("Stop physics before editing the pose.")
+        if self._mj_model is None or self._mj_data is None:
+            raise ValueError("Load a model first.")
+        return self._mj_model, self._mj_data
+
+    def _forward_pose(self) -> None:
+        mujoco.mj_forward(self._mj_model, self._mj_data)
+        if self._scene:
+            self._scene.update_from_mjdata(self._mj_data)
+
+    def model_info(self) -> dict:
+        with self._scene_lock:
+            model = self._mj_model
+            if model is None:
+                return {"keyframes": [], "sensors": [], "can_save_pose": False, "payload_mass": None}
+            payload = _payload_body(model)
+            return {
+                "keyframes": [model.key(i).name for i in range(model.nkey) if model.key(i).name],
+                "sensors": [{"name": model.sensor(i).name or f"sensor_{i}",
+                             "size": int(model.sensor_dim[i])} for i in range(model.nsensor)],
+                "can_save_pose": bool(model.njnt) and all(model.joint(i).name for i in range(model.njnt)),
+                "payload_mass": float(model.body_mass[payload]) if payload >= 0 else 0.0,
+            }
+
+    def capture_pose(self) -> dict:
+        with self._scene_lock:
+            model, data = self._paused_model()
+            pose = poses.capture(model, data.qpos)
+            poses.positions(model, pose)
+            return pose
+
+    def load_pose(self, *, pose: dict | None = None, keyframe: str | None = None) -> None:
+        with self._scene_lock:
+            model, data = self._paused_model()
+            if keyframe is not None:
+                kid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_KEY, keyframe)
+                if kid < 0:
+                    raise ValueError(f'Unknown keyframe "{keyframe}".')
+                qpos = model.key_qpos[kid]
+            else:
+                qpos = poses.positions(model, pose)
+            self._clear_preview()
+            mujoco.mj_resetData(model, data)
+            data.qpos[:] = qpos
+            self._forward_pose()
 
     def set_joint(self, qadr: int, value: float) -> None:
         """Pose one joint. Ignored while physics is running, which owns qpos."""
-        if self._simulate:
-            return
         with self._scene_lock:
-            if self._mj_data is None or self._mj_model is None:
+            if self._simulate or self._mj_data is None:
                 return
-            if not 0 <= qadr < len(self._mj_data.qpos):
-                return
-            self._mj_data.qpos[qadr] = float(value)
-            mujoco.mj_forward(self._mj_model, self._mj_data)
-            if self._scene:
-                self._scene.update_from_mjdata(self._mj_data)
+            joint = next((j for j in self._joints if j["qadr"] == qadr), None)
+            if joint is None or not math.isfinite(value):
+                raise ValueError("Invalid joint position.")
+            if joint["limited"] and not joint["lo"] <= value <= joint["hi"]:
+                # Range inputs can round their last step by a few ulps.
+                if not joint["lo"] - 1e-8 <= value <= joint["hi"] + 1e-8:
+                    raise ValueError("Joint position is outside its range.")
+                value = min(joint["hi"], max(joint["lo"], value))
+            self._mj_data.qpos[qadr] = value
+            self._forward_pose()
 
     def _clear_preview(self) -> None:
         """Called under the scene lock; preview momentum never enters physics."""
@@ -148,28 +263,91 @@ class Viewer3D:
 
     # ── model ─────────────────────────────────────────────────────────────────
 
-    def load_model(self, mjcf_path: Path) -> bool:
-        """Replace the 3D scene with a freshly-generated MJCF, in place."""
+    @classmethod
+    def prepare_model(cls, mjcf_path: Path, *, pose: dict | None = None):
+        """Compile and pose a candidate without touching the live scene."""
         scene_xml = Path(mjcf_path).parent / "scene.xml"
         load_path = scene_xml if scene_xml.is_file() else Path(mjcf_path)
-        try:
-            # Not `from_xml_path`: MuJoCo caches meshes by path, and every build
-            # rewrites the same folder.
-            model = mjcf_assets.load_model(load_path)
-            data = mujoco.MjData(model)
-            self._reset_data(model, data)
-            with self._scene_lock:
+        model = mjcf_assets.load_model(load_path)
+        data = mujoco.MjData(model)
+        if pose is None:
+            cls._reset_data(model, data)
+        else:
+            data.qpos[:] = poses.positions(model, pose)
+            mujoco.mj_forward(model, data)
+        return model, data
+
+    def check_payload_candidate(self, candidate: mujoco.MjModel, expected_mass: float) -> None:
+        """A payload switch is limited to the installed box on a compatible model."""
+        with self._scene_lock:
+            current, _ = self._paused_model()
+        new_payload = _payload_body(candidate)
+        mass = float(candidate.body_mass[new_payload]) if new_payload >= 0 else 0.0
+        if not math.isclose(mass, expected_mass, rel_tol=5e-6, abs_tol=1e-8):
+            raise ValueError("Generated payload mass differs from the requested setting.")
+
+        def parts(model, payload):
+            bodies = [i for i in range(1, model.nbody) if i != payload]
+            geoms = [i for i in range(model.ngeom) if model.geom_bodyid[i] != payload]
+            return bodies, geoms
+
+        before_bodies, before_geoms = parts(current, _payload_body(current))
+        after_bodies, after_geoms = parts(candidate, new_payload)
+        comparisons = (
+            ("body", before_bodies, after_bodies, ("mass", "inertia", "pos", "quat", "ipos", "iquat")),
+            ("geom", before_geoms, after_geoms, ("type", "size", "pos", "quat", "friction",
+                                                "solref", "solimp", "contype", "conaffinity")),
+        )
+        mismatch = "The regenerated robot differs beyond its payload. Generate the design first."
+        for kind, before, after, fields in comparisons:
+            old_names = [getattr(current, kind)(i).name for i in before]
+            new_names = [getattr(candidate, kind)(i).name for i in after]
+            if old_names != new_names or any(not np.allclose(
+                    getattr(current, f"{kind}_{field}")[before],
+                    getattr(candidate, f"{kind}_{field}")[after], rtol=5e-6, atol=1e-8)
+                    for field in fields):
+                raise ValueError(mismatch)
+
+        # The payload is fixed. There are no joints, DOFs or drives to remap.
+        for field in ("jnt_axis", "jnt_pos", "jnt_range", "jnt_limited",
+                      "dof_armature", "dof_damping", "dof_frictionloss",
+                      "actuator_trnid", "actuator_gear", "actuator_ctrlrange",
+                      "actuator_forcerange", "actuator_gainprm", "actuator_biasprm"):
+            before, after = getattr(current, field), getattr(candidate, field)
+            if before.shape != after.shape or not np.allclose(before, after, rtol=5e-6, atol=1e-8):
+                raise ValueError(mismatch)
+
+    def install_model(self, model: mujoco.MjModel, data: mujoco.MjData) -> None:
+        """Commit a candidate after compilation and pose checks have passed."""
+        with self._scene_lock:
+            self.server.scene.reset()
+            try:
+                scene = ViserMujocoScene(self.server, model, num_envs=1)
+                scene.update_from_mjdata(data)
+            except Exception:
                 self.server.scene.reset()
-                self._scene = ViserMujocoScene(self.server, model, num_envs=1)
-                self._mj_model = model
-                self._mj_data = data
-                self._preview_velocities = {}
-                self._scene.update_from_mjdata(data)
+                if self._mj_model is not None and self._scene is not None:
+                    self._scene = ViserMujocoScene(self.server, self._mj_model, num_envs=1)
+                    self._scene.update_from_mjdata(self._mj_data)
+                raise
+            self._mj_model, self._mj_data, self._scene = model, data, scene
+            self._scan_joints()
+
+    def load_model(self, mjcf_path: Path) -> bool:
+        """Replace the 3D scene with a freshly-generated MJCF, in place."""
+        try:
+            self.install_model(*self.prepare_model(mjcf_path))
         except Exception as exc:
             self.set_status(f"**Error loading model:** {exc}")
             return False
-        self._scan_joints()
         return True
+
+    def clear_model(self) -> None:
+        with self._scene_lock:
+            self.server.scene.reset()
+            self._mj_model = self._mj_data = self._scene = None
+            self._simulate = False
+            self._scan_joints()
 
     def reset_pose(self, *, zero: bool = False) -> None:
         with self._scene_lock:
