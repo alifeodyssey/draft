@@ -120,7 +120,8 @@ python -X utf8 scripts/render_galileo_standup.py $galileoScene $galileoDynamics 
 | 参数 | 当前默认值 | 来源 |
 |---|---|---|
 | 机体长宽高 | 0.5 / 0.30 / 0.20 m | 用户指定厚度 200 mm；J1 保持躯干高度中心 z=0 |
-| 大腿 / 小腿长 | 0.24 / 0.23 m | 用户保存设计 |
+| 躯干倒角系数 | 0.1 | 用户指定 |
+| 大腿 / 小腿长 | 0.26 / 0.24 m | 与 MATLAB 版本对齐 |
 | 大腿固定斜角 | 30 deg | 用户保存设计，显式转为 rad |
 | 站姿 J1 / J2 / J3 | -20 / 0 / -100 deg | J3 默认 `2*(standing_j1_deg-thigh_cant_deg)`，也可独立调整 |
 | J1 / J2 / J3 行程 | [-2.5,2.5] / [-pi/2,pi/2] / [-2.8,pi/2] rad | 保留原概念验证行程 |

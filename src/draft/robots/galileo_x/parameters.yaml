@@ -45,11 +45,11 @@ j3_range: [-2.8, 1.5707963267948966]
 
 # Illustrative lengths [m]: thigh from the canted mount to knee axis;
 # shank from knee axis to wheel axis (perpendicular distance between axes).
-# Latest saved design: galileo_x_20261123_135703. Offsets are additional.
+# Leg lengths follow the MATLAB geometry. Offsets are additional.
 torso_lx: 0.5
 torso_ly: 0.30
 torso_lz: 0.20
-torso_chamfer: 0.35
+torso_chamfer: 0.1
 
 # Additional payload mounted on top of the torso. Set the mass to 0 to omit it.
 payload_mass_kg: 60.0
@@ -63,8 +63,8 @@ _torso_outline: >-
   ${[[-torso_ly / 2, -torso_lz / 2], [torso_ly / 2, -torso_lz / 2],
   [torso_ly / 2, torso_lz / 2], [-torso_ly / 2, torso_lz / 2]]
   if _matlab_linked else rect_outline(torso_ly, torso_lz, torso_chamfer)}
-upper_leg_link_length: 0.24
-lower_leg_link_length: 0.23
+upper_leg_link_length: 0.26
+lower_leg_link_length: 0.24
 thigh_cant_deg: 30.0
 thigh_cant_rad: ${thigh_cant_deg * pi / 180}
 # User-specified nominal J1 angle; knee default is an illustrative crouch.

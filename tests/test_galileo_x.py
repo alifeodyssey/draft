@@ -650,7 +650,7 @@ def test_sitting_path_checks_real_geometries_through_body_floor_contact(generate
     assert report['minimum']['parts']['distance_m'] >= params['assembly_clearance'] - 2e-6
     assert report['minimum']['hardware_floor']['distance_m'] == pytest.approx(0.020, abs=1e-6)
     assert report['end_torso_floor_gap_m'] == pytest.approx(0, abs=2e-6)
-    assert list(report['end_wheel_floor_gaps_m'].values()) == pytest.approx([0.0990241] * 4, abs=2e-6)
+    assert list(report['end_wheel_floor_gaps_m'].values()) == pytest.approx([0.1096572] * 4, abs=2e-6)
     assert report['end_joint_degrees']['fl_j1'] == pytest.approx(-140)
     assert report['end_joint_degrees']['fl_j3'] == pytest.approx(-145)
 
