@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import mimetypes
 from pathlib import Path
@@ -23,13 +24,16 @@ from draft.paths import repo_root
 _REPO_ROOT = repo_root()
 from draft.trends import motor_solve
 from draft.editor.core.schema import ParamKind
-from draft.editor.core.session import EditorSession, FeasibilitySummary, build_robot, publish_build
+from draft.editor.core.session import (
+    EditorSession, FeasibilitySummary, build_robot, publish_build, read_selection, write_selection,
+)
 from draft.editor.core import fits, poses
 from draft.editor.shared import discover_robot_types
 from draft.editor.viewer import Viewer3D
 
 
 _STATIC = Path(__file__).parent / "static"
+_LOG = logging.getLogger(__name__)
 
 #: Seconds of quiet after an edit before the model is rebuilt.
 REGEN_DEBOUNCE = 0.6
@@ -37,7 +41,7 @@ REGEN_DEBOUNCE = 0.6
 #: Points along the speed axis of the torque–speed plot.
 _PLOT_SAMPLES = 72
 _POSE_ACTIONS = frozenset({
-    "set_joint", "set_torso_pitch", "reset_pitch", "set_preview_velocity", "stop_preview",
+    "set_joint", "set_torso_pitch", "reset_pitch", "set_base_z", "set_preview_velocity", "stop_preview",
     "save_pose", "load_pose", "reset_pose", "simulate", "set_top_payload",
 })
 
@@ -58,17 +62,18 @@ class WebEditor:
     so switching types does not lose edits.
     """
 
-    def __init__(self, viewer: Viewer3D, repo_root: Path = _REPO_ROOT) -> None:
+    def __init__(self, viewer: Viewer3D, repo_root: Path = _REPO_ROOT, *,
+                 generated_base: Path | None = None) -> None:
         self.repo_root = repo_root
         self.viewer = viewer
-        self.generated_base = repo_root / "generated"
-        self.generated_base.mkdir(parents=True, exist_ok=True)
+        self.generated_base = generated_base if generated_base is not None else repo_root / "generated"
+        self._last_robot, self._last_folders = read_selection(self.generated_base)
 
         self.configs = discover_robot_types(repo_root)
         if not self.configs:
             raise RuntimeError(f"No robots found under {repo_root}/src/draft/robots")
         self._sessions: dict[str, EditorSession] = {}
-        self.robot = sorted(self.configs)[0]
+        self.robot = self._last_robot if self._last_robot in self.configs else sorted(self.configs)[0]
         self.status = {"text": "Ready.", "kind": "info"}
         self.report: dict | None = None
 
@@ -85,6 +90,10 @@ class WebEditor:
     def session(self) -> EditorSession:
         if self.robot not in self._sessions:
             s = EditorSession(self.configs[self.robot], self.generated_base)
+            remembered = self._last_folders.get(self.robot)
+            folder = s.folders.dirs.get(remembered)
+            if folder is not None and s.folders.mjcf(folder) is not None:
+                s.folders.select(remembered)
             s.load_selected_folder()
             self._sessions[self.robot] = s
         return self._sessions[self.robot]
@@ -289,22 +298,20 @@ class WebEditor:
                 self._cancel_regen()
                 self.report = None
                 self._set_status(f"{self.robot} selected.")
+                self._refresh_selection()
                 self._show_selected()
 
         elif kind == "select_folder":
             self._cancel_regen()
-            s = self.session
-            s.folders.select(msg["folder"])
-            s.load_selected_folder()
+            self._select_folder(msg["folder"])
             self.report = None
-            self._set_status(f"Loaded {s.folders.selected}.")
-            self._show_selected()
+            self._set_status(f"Selected {self.session.folders.selected}.")
+            self._show_selected(recover=False)
 
         elif kind == "refresh_folders":
-            selected = self.session.folders.selected
-            self.session.folders.refresh()
-            if self.session.folders.selected != selected:
-                self.session.load_selected_folder()
+            if self._refresh_selection() or (
+                    self._loaded_mjcf is not None and self.session.folders.mjcf() is None):
+                self._cancel_regen()
                 self._show_selected()
 
         elif kind == "patch":
@@ -360,6 +367,13 @@ class WebEditor:
         elif kind == "reset_pitch":
             self.viewer.set_torso_pitch(0.0)
             self._pose_revision += 1
+
+        elif kind == "set_base_z":
+            value = _finite(msg.get("z_m"))
+            if value is None:
+                raise ValueError("Enter a finite Base Z height.")
+            self.viewer.set_base_z(value)
+            return
 
         elif kind == "save_pose":
             folder = self._require_loaded_folder()
@@ -427,26 +441,71 @@ class WebEditor:
     def _mark_loaded(self, mjcf: Path) -> None:
         self._loaded_mjcf = mjcf.resolve()
         self._pose_revision += 1
-        self.viewer.set_status(f"Viewing: **{mjcf.parent.name}**")
+        folder = mjcf.parent.name
+        self.viewer.set_status(f"Viewing: **{folder}**")
+        if self._last_robot == self.robot and self._last_folders.get(self.robot) == folder:
+            return
+        folders = {**self._last_folders, self.robot: folder}
+        try:
+            write_selection(self.generated_base, self.robot, folders)
+        except OSError as exc:
+            _LOG.warning("Could not save editor folder selection: %s", exc)
+        else:
+            self._last_robot = self.robot
+            self._last_folders = folders
 
     def _clear_model(self) -> None:
         self._loaded_mjcf = None
         self._pose_revision += 1
         self.viewer.clear_model()
 
-    def _show_selected(self) -> None:
+    def _select_folder(self, name: str) -> None:
+        s = self.session
+        s.folders.select(name)
+        s.reset_to_defaults()
+        s.load_selected_folder()
+
+    def _refresh_selection(self) -> bool:
+        folders = self.session.folders
+        before = folders.selected
+        folders.refresh()
+        if folders.selected == before:
+            return False
+        self._select_folder(folders.selected)
+        return True
+
+    def _show_selected(self, *, recover: bool = True) -> None:
         try:
-            mjcf = self.session.folders.mjcf()
+            folders = self.session.folders
         except Exception:
-            mjcf = None   # state() reports why
-        if mjcf is None:
             self._clear_model()
-        elif self.viewer.load_model(mjcf):
+            return  # state() reports why the robot could not be described
+        names = [folders.selected]
+        if recover:
+            names.extend(name for name in folders.model_names() if name != folders.selected)
+        failed = None
+        for name in names:
+            directory = folders.dirs.get(name)
+            mjcf = folders.mjcf(directory) if directory is not None else None
+            if mjcf is None:
+                continue
+            if not self.viewer.load_model(mjcf):
+                failed = name
+                continue
+            if name != folders.selected:
+                self._select_folder(name)
+            self._set_status(f"Loaded {name}.", "ok")
             self._mark_loaded(mjcf)
             self._set_report(FeasibilitySummary.read(mjcf.parent))
-        else:
-            self._clear_model()
-            self._set_status(f"Could not load the model in {mjcf.parent.name}.", "error")
+            return
+        self._clear_model()
+        self._set_report(None)
+        if recover and folders.selected_dir is not None:
+            self._select_folder("(none)")
+        if failed is not None:
+            self._set_status(f"Could not load the model in {failed}.", "error")
+        elif recover:
+            self._set_status(f"No generated {self.robot} designs to load.")
 
     # ── generation ────────────────────────────────────────────────────────────
 

@@ -25,6 +25,7 @@ let fitData = null;        // the catalogue + curves, sent once on connect
 let fitCanvases = [];      // the four panels, rebuilt with the board
 const poseRows = new Map();
 let pitchFields = null;
+let baseZFields = null;
 let poseLibrary = null;
 const panels = new Map();
 
@@ -523,6 +524,7 @@ const LEGS = [
 
 function buildPose(s, body) {
   pitchFields = null;
+  baseZFields = null;
   poseLibrary = null;
   if (!s.joints.length && !s.torso_pitch && !s.keyframes.length) {
     body.append(el("p", "hint", "Load or generate a model to edit its pose."));
@@ -650,7 +652,87 @@ function buildPitch() {
   const hint = el("p", "hint");
   field.append(controls, hint);
   pitchFields = { slider, number, reset, hint };
+  buildBaseZ(field);
   return field;
+}
+
+function buildBaseZ(field) {
+  const controls = el("div", "pitch-controls base-z-controls");
+  const slider = el("input");
+  slider.type = "range";
+  slider.id = "base-z-slider";
+  slider.step = "1";
+  slider.setAttribute("aria-label", "Base Z slider in millimetres");
+  const number = el("input");
+  number.type = "number";
+  number.id = "base-z-mm";
+  number.step = "any";
+  const label = el("label", "field inline");
+  label.append(el("span", null, "Base Z (mm)"), number);
+  controls.append(slider, label);
+  const ground = el("output", "hint ground-check");
+  ground.id = "ground-check";
+  ground.setAttribute("aria-live", "polite");
+  field.append(controls, ground);
+  baseZFields = { slider, number, ground };
+
+  const emit = (mm) => sendCoalesced("base-z", poseMessage("set_base_z", { z_m: mm / 1000 }));
+  slider.oninput = () => {
+    number.setCustomValidity("");
+    number.value = slider.value;
+    emit(slider.valueAsNumber);
+  };
+  const commit = () => {
+    const mm = number.valueAsNumber;
+    if (!Number.isFinite(mm)) {
+      number.setCustomValidity("Enter a finite height in millimetres.");
+      number.reportValidity();
+      return;
+    }
+    number.setCustomValidity("");
+    showBaseZ(mm);
+    emit(mm);
+  };
+  number.oninput = () => number.setCustomValidity("");
+  number.onchange = commit;
+  number.onkeydown = (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      commit();
+    }
+  };
+}
+
+function showBaseZ(mm) {
+  const { slider, number } = baseZFields;
+  // Keep a usable slider range while accepting heights outside it by typing.
+  slider.min = String(Math.min(-100, Math.floor(mm)));
+  slider.max = String(Math.max(1000, Math.ceil(mm)));
+  slider.value = String(mm);
+  number.value = String(Number(mm.toFixed(3)));
+}
+
+function applyBaseZ(s, active, force) {
+  if (!baseZFields) return;
+  const { slider, number, ground } = baseZFields;
+  slider.disabled = number.disabled = !!state.simulate || !!state.building;
+  if (Number.isFinite(s.base_z_m) && (force || (active !== slider && active !== number))) {
+    number.setCustomValidity("");
+    showBaseZ(s.base_z_m * 1000);
+  }
+  ground.hidden = !!state.simulate;
+  const check = s.ground_check;
+  const parts = Object.entries(check?.depths_m || {})
+    .filter(([, depth]) => depth > check.threshold_m)
+    .map(([name, depth]) => {
+      const part = name === "torso" ? "Torso" : name.slice(0, 2).toUpperCase() + " wheel";
+      return part + " " + (depth * 1000).toFixed(1) + " mm";
+    });
+  const message = parts.length ? "Ground penetration — " + parts.join(", ")
+    : check ? "No ground penetration over " + check.threshold_m * 1000 + " mm."
+    : "Ground check unavailable.";
+  ground.dataset.kind = parts.length ? "warning" : "info";
+  if (ground.textContent !== message) ground.textContent = message;
 }
 
 function buildSimulation(s, body) {
@@ -735,6 +817,8 @@ function jointGrid(joints, name = (j) => j.name) {
 function applyPose(s, force = false) {
   state.joints = s.joints;
   state.torso_pitch = s.torso_pitch;
+  state.base_z_m = s.base_z_m;
+  state.ground_check = s.ground_check;
   const active = document.activeElement;
   if (pitchFields) {
     const { slider, number, reset, hint } = pitchFields;
@@ -750,6 +834,7 @@ function applyPose(s, force = false) {
       slider.value = usable ? String(degrees) : "0";
     }
   }
+  applyBaseZ(s, active, force);
   for (const j of s.joints || []) {
     const row = poseRows.get(j.name);
     if (!row) continue;

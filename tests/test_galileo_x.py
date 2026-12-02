@@ -300,8 +300,7 @@ def test_editor_selects_changes_and_regenerates_galileo_x(tmp_path):
         model_info=lambda: {'keyframes': [], 'sensors': [], 'can_save_pose': False, 'payload_mass': 0},
         load_model=view, clear_model=lambda: None, set_status=lambda text: None,
     )
-    editor = WebEditor(viewer, repo_root())
-    editor.generated_base = tmp_path
+    editor = WebEditor(viewer, repo_root(), generated_base=tmp_path)
 
     async def exercise():
         await editor.handle({'type': 'select_robot', 'robot': 'galileo_x'})
@@ -506,8 +505,7 @@ def test_viewer_load_reset_zero_reload_and_stop_restore_named_stance(generated, 
     assert viewer.has_standing_pose
     expected = _standing(model).qpos.copy()
     np.testing.assert_allclose(viewer._mj_data.qpos, expected)
-    editor = WebEditor(viewer, repo_root())
-    editor.generated_base = tmp_path
+    editor = WebEditor(viewer, repo_root(), generated_base=tmp_path)
 
     async def exercise():
         await editor.handle({'type': 'select_robot', 'robot': 'galileo_x'})

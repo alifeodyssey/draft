@@ -38,6 +38,15 @@ def generated_dir() -> Path:
     return d
 
 
+def evaluation_dir(robot: str, design_dir: Path) -> Path:
+    """Result root for a design, outside the generated model tree."""
+    root = repo_root()
+    design = design_dir.resolve()
+    generated = root / "generated"
+    name = design.relative_to(generated) if design.is_relative_to(generated) else design.name
+    return root / "eval_results" / robot / name
+
+
 def configs_dir() -> Path:
     """Experiment configuration that is not part of any robot's own spec."""
     return repo_root() / "experiments"

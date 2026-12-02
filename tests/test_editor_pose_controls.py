@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+import os
 import threading
 from types import SimpleNamespace
 
@@ -30,8 +31,7 @@ def editor(tmp_path, monkeypatch):
     viewer._mj_model = viewer._mj_data = viewer._scene = None
     viewer._scan_joints()
 
-    editor = WebEditor(viewer, repo_root())
-    editor.generated_base = tmp_path
+    editor = WebEditor(viewer, repo_root(), generated_base=tmp_path)
     editor.robot = "galileo_x"
     editor.session.set("payload_mass_kg", 37.25)
     asyncio.run(editor.handle({"type": "generate"}))
@@ -173,3 +173,113 @@ def test_payload_install_failure_keeps_current_model_and_files(editor, monkeypat
     assert viewer._mj_model is model
     assert editor.session.get("payload_mass_kg") == pytest.approx(37.25)
     assert {p.name: p.read_bytes() for p in folder.iterdir() if p.is_file()} == before
+
+
+def test_base_z_updates_only_height_and_survives_pose_save(editor):
+    viewer = editor.viewer
+    model, data = viewer._mj_model, viewer._mj_data
+    addr = int(model.joint("torso_link_freejoint").qposadr[0])
+    data.qpos[addr:addr + 2] = [0.03, -0.09]
+    viewer.set_torso_pitch(18.5)
+    viewer.set_joint(int(model.joint("fl_j2").qposadr[0]), 0.32)
+    expected = data.qpos.copy()
+    expected[addr + 2] = 0.325125
+
+    async def exercise():
+        await editor.handle({"type": "set_base_z", "z_m": expected[addr + 2]})
+        np.testing.assert_array_equal(data.qpos, expected)
+        assert data.body("torso_link").xpos[2] == pytest.approx(0.325125)
+        assert editor.state()["base_z_m"] == pytest.approx(0.325125)
+        await editor.handle({"type": "save_pose", "name": "Base height"})
+        await editor.handle({"type": "reset_pose"})
+        assert editor.state()["base_z_m"] != 0.325125
+        await editor.handle({"type": "load_pose", "source": "saved", "name": "Base height"})
+        np.testing.assert_allclose(data.qpos, expected, atol=1e-12)
+
+    asyncio.run(exercise())
+
+
+def test_ground_checks_torso_and_collidable_wheels(editor):
+    viewer = editor.viewer
+    standing_z = viewer.pose_state()["base_z_m"]
+    assert not viewer.pose_state()["ground_check"]["depths_m"]
+    viewer.set_base_z(standing_z - 0.001)
+    check = viewer.pose_state()["ground_check"]
+    assert all(depth < check["threshold_m"] for depth in check["depths_m"].values())
+
+    viewer.set_base_z(standing_z - 0.018)
+    depths = viewer.pose_state()["ground_check"]["depths_m"]
+    assert depths == pytest.approx({f"{leg}_wheel": 0.018 for leg in ("fl", "fr", "rl", "rr")}, abs=2e-6)
+    viewer.set_base_z(0.075)
+    assert viewer.pose_state()["ground_check"]["depths_m"]["torso"] == pytest.approx(0.025, abs=2e-6)
+
+
+def test_folder_recovery_is_per_robot_and_pose_libraries_are_independent(editor):
+    from draft.editor.core.session import EditorSession, build_robot
+    from draft.editor.web.server import WebEditor
+
+    base = editor.generated_base
+    original = editor.session.folders.selected_dir
+    latest = base / "galileo_x_matlab_fixture"
+    overrides = {**editor.session.collect(), "matlab_exchange_version": 1,
+                 "j1_motor_inner_clearance_m": .18}
+    result = build_robot(editor.configs["galileo_x"], overrides, latest)
+    assert result.ok, result.error
+    config = editor.configs["quadruped"]
+    result = build_robot(config, EditorSession(config, base).collect(), base / "quadruped_fixture")
+    assert result.ok, result.error
+
+    async def exercise():
+        editor.viewer.set_base_z(.37)
+        await editor.handle({"type": "save_pose", "name": "Shared name"})
+        await editor.handle({"type": "refresh_folders"})
+        assert editor.session.folders.selected_dir == original
+        assert editor.state()["base_z_m"] == pytest.approx(.37)
+        await editor.handle({"type": "select_folder", "folder": latest.name})
+        assert editor.state()["saved_poses"] == []
+        assert set(editor.state()["keyframes"]) == {"standing", "crouched"}
+        await editor.handle({"type": "load_pose", "source": "keyframe", "name": "crouched"})
+        model = editor.viewer._mj_model
+        crouched = model.key("crouched").qpos.copy()
+        np.testing.assert_array_equal(editor.viewer._mj_data.qpos, crouched)
+        await editor.handle({"type": "save_pose", "name": "Shared name"})
+        await editor.handle({"type": "select_folder", "folder": original.name})
+        await editor.handle({"type": "load_pose", "source": "saved", "name": "Shared name"})
+        assert editor.state()["base_z_m"] == pytest.approx(.37)
+
+        await editor.handle({"type": "select_robot", "robot": "quadruped"})
+        restarted = WebEditor(editor.viewer, editor.repo_root, generated_base=base)
+        restarted._show_selected()
+        assert restarted.robot == "quadruped"
+        assert restarted.session.folders.selected == "quadruped_fixture"
+        await restarted.handle({"type": "select_robot", "robot": "galileo_x"})
+        assert restarted.session.folders.selected_dir == original
+
+        original.rename(base / "archived")
+        (base / "archived" / "galileo_x.xml").rename(base / "archived" / "not-a-design.xml")
+        corrupt = base / "galileo_x_20990101_000000"
+        corrupt.mkdir()
+        invalid = corrupt / "galileo_x.xml"
+        invalid.write_text("<broken", encoding="utf-8")
+        os.utime(invalid, (2_000_000_000, 2_000_000_000))
+        startup = WebEditor(editor.viewer, editor.repo_root, generated_base=base)
+        startup._show_selected()
+        assert startup.session.folders.selected_dir == latest
+        await startup.handle({"type": "load_pose", "source": "saved", "name": "Shared name"})
+        np.testing.assert_allclose(startup.viewer._mj_data.qpos, crouched, atol=1e-12)
+        assert startup.state()["folders"].count(latest.name) == 1
+
+    asyncio.run(exercise())
+
+
+def test_start_with_no_project_never_generates_until_requested(editor, tmp_path):
+    from draft.editor.web.server import WebEditor
+
+    empty = tmp_path / "new_generated_root"
+    first = WebEditor(editor.viewer, editor.repo_root, generated_base=empty)
+    first._show_selected()
+    assert not empty.exists()
+    assert first.state()["folders"] == ["(none)"]
+    asyncio.run(first.handle({"type": "new_from_defaults"}))
+    assert first.session.folders.mjcf().is_file()
+    assert first.status["kind"] == "ok"

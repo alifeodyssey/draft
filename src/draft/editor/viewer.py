@@ -22,15 +22,41 @@ from draft.editor.core import poses
 from draft.generation import mjcf_assets
 
 
-def _torso_quat_addr(model: mujoco.MjModel) -> int | None:
-    """The quaternion of torso_link's free joint starts after its xyz."""
-    bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "torso_link")
-    if bid < 0 or model.body_parentid[bid] != 0 or model.body_jntnum[bid] != 1:
+_PENETRATION_LIMIT_M = 0.002
+
+
+def _torso_qpos_addr(model: mujoco.MjModel) -> int | None:
+    """First of the free joint's three xyz and four wxyz coordinates."""
+    jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "torso_link_freejoint")
+    if jid < 0 or model.jnt_type[jid] != mujoco.mjtJoint.mjJNT_FREE:
         return None
-    jid = model.body_jntadr[bid]
-    if model.jnt_type[jid] != mujoco.mjtJoint.mjJNT_FREE:
+    bid = int(model.jnt_bodyid[jid])
+    if model.body(bid).name != "torso_link" or model.body_parentid[bid] != 0:
         return None
-    return int(model.jnt_qposadr[jid]) + 3
+    return int(model.jnt_qposadr[jid])
+
+
+def _ground_check(model: mujoco.MjModel, data: mujoco.MjData) -> dict | None:
+    """Report the deepest collision contact of each part with the scene floor."""
+    floor = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "floor")
+    if floor < 0 or model.opt.disableflags & mujoco.mjtDisableBit.mjDSBL_CONTACT:
+        return None
+    torso = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "torso_link")
+    depths: dict[str, float] = {}
+    for contact in data.contact:
+        first, second = contact.geom1, contact.geom2
+        other = second if first == floor else first if second == floor else -1
+        if other < 0 or contact.dist >= 0:
+            continue
+        name = model.geom(other).name
+        if model.geom_bodyid[other] == torso:
+            part = "torso"
+        elif name.endswith("_wheel_geom"):
+            part = name.removesuffix("_geom")
+        else:
+            continue
+        depths[part] = max(depths.get(part, 0.0), -float(contact.dist))
+    return {"threshold_m": _PENETRATION_LIMIT_M, "depths_m": depths}
 
 
 def _pitch_degrees(quat: np.ndarray) -> float | None:
@@ -114,13 +140,16 @@ class Viewer3D:
         """Read the joint angles and base orientation from one scene state."""
         with self._scene_lock:
             model, data = self._mj_model, self._mj_data
-            addr = None if model is None else _torso_quat_addr(model)
-            pitch = None if addr is None else {"degrees": _pitch_degrees(data.qpos[addr:addr + 4])}
+            addr = None if model is None else _torso_qpos_addr(model)
             return {
                 "joints": [{**j, "value": float(data.qpos[j["qadr"]]),
                             "preview_velocity": self._preview_velocities.get(j["name"], 0.0)}
                            for j in self._joints],
-                "torso_pitch": pitch,
+                "torso_pitch": ({"degrees": _pitch_degrees(data.qpos[addr + 3:addr + 7])}
+                                if addr is not None else None),
+                "base_z_m": float(data.qpos[addr + 2]) if addr is not None else None,
+                "ground_check": (_ground_check(model, data)
+                                 if addr is not None and not self._simulate else None),
                 "simulate": self._simulate,
             }
 
@@ -134,10 +163,10 @@ class Viewer3D:
         target = math.copysign(math.floor(2 * abs(degrees) + 0.5) / 2, degrees)
         with self._scene_lock:
             model, data = self._paused_model()
-            addr = _torso_quat_addr(model)
+            addr = _torso_qpos_addr(model)
             if addr is None:
                 raise ValueError("This model has no torso_link free joint.")
-            quat = data.qpos[addr:addr + 4]
+            quat = data.qpos[addr + 3:addr + 7]
             current = _pitch_degrees(quat)
             if current is None:
                 raise ValueError("Torso Pitch is undefined here. Reset the pose first.")
@@ -152,6 +181,17 @@ class Viewer3D:
             if abs(target) == 180 and updated[2] * target < 0:
                 updated *= -1
             quat[:] = updated / np.linalg.norm(updated)
+            self._forward_pose()
+
+    def set_base_z(self, meters: float) -> None:
+        if not math.isfinite(meters) or abs(meters) >= mujoco.mjMAXVAL:
+            raise ValueError("Enter a finite Base Z height within MuJoCo's position range.")
+        with self._scene_lock:
+            model, data = self._paused_model()
+            addr = _torso_qpos_addr(model)
+            if addr is None:
+                raise ValueError("This model has no torso_link_freejoint.")
+            data.qpos[addr + 2] = meters
             self._forward_pose()
 
     def _paused_model(self) -> tuple[mujoco.MjModel, mujoco.MjData]:

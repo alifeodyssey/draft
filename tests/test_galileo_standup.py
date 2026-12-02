@@ -1,22 +1,25 @@
 """Regression for timed stand-up control and exact dynamics-log replay."""
 
 import runpy
+import sys
 
 import mujoco
 import numpy as np
 import pytest
 
+import draft.paths
 from draft.generation.generator import RobotGenerator
 from draft.paths import repo_root
 from draft.robots import robot_dir
 
 
-def test_standup_uses_only_j1_j2_j3_references_for_control(tmp_path):
+def test_standup_uses_only_j1_j2_j3_references_for_control(tmp_path, monkeypatch):
     script = runpy.run_path(str(repo_root() / "scripts" / "simulate_galileo_standup.py"))
     joints = script["JOINTS"]
     overrides = {"matlab_exchange_version": 1, "j1_motor_inner_clearance_m": .18}
-    RobotGenerator(robot_dir("galileo_x")).generate(tmp_path, params_override=overrides)
-    model = mujoco.MjModel.from_xml_path(str(tmp_path / "scene.xml"))
+    design = tmp_path / "generated" / "galileo_x_matlab" / "test_design"
+    RobotGenerator(robot_dir("galileo_x")).generate(design, params_override=overrides)
+    model = mujoco.MjModel.from_xml_path(str(design / "scene.xml"))
     qpos_ids = [model.joint(name).qposadr[0] for name in joints]
     initial = model.key("crouched").qpos[qpos_ids]
     travel = model.key("standing").qpos[qpos_ids] - initial
@@ -56,6 +59,17 @@ def test_standup_uses_only_j1_j2_j3_references_for_control(tmp_path):
         t = np.minimum(actual["time"], 1)
         expected = initial[index] + (10*t**3 - 15*t**4 + 6*t**5) * travel[index]
         np.testing.assert_allclose(actual[f"{joint}_q_ref"], expected, rtol=0, atol=1e-12)
+
+    before = set(design.iterdir())
+    main = script["main"]
+    monkeypatch.setattr(draft.paths, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["simulate_galileo_standup.py", str(design), str(reference)])
+    monkeypatch.setitem(main.__globals__, "plot_torques", lambda path, *_: path.touch())
+    assert main() == 0
+    results = tmp_path / "eval_results" / "galileo_x" / "galileo_x_matlab" / "test_design"
+    (summary,) = results.glob("standup/*/standup_summary.json")
+    assert (summary.parent / "standup_dynamics.csv").is_file()
+    assert set(design.iterdir()) == before
 
 
 def test_replay_reads_all_coordinates_by_name_and_keeps_endpoints(tmp_path):

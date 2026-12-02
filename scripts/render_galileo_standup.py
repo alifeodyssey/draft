@@ -14,6 +14,8 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
+from draft.paths import evaluation_dir, repo_root
+
 
 LEGS = ("fl", "fr", "rl", "rr")
 JOINTS = tuple(f"{leg}_j{role}" for leg in LEGS for role in (1, 2, 3, 4))
@@ -213,7 +215,11 @@ def main() -> int:
         parser.error("--fps must be positive")
 
     scene = args.scene / "scene.xml" if args.scene.is_dir() else args.scene
-    output = (args.output_dir or args.dynamics.parent / "replay").resolve()
+    run_dir = args.dynamics.resolve().parent
+    design_dir = scene.resolve().parent
+    if run_dir.is_relative_to(design_dir) or run_dir.is_relative_to(repo_root() / "generated"):
+        run_dir = evaluation_dir("galileo_x", design_dir) / "standup" / run_dir.name
+    output = (args.output_dir or run_dir / "replay").resolve()
     video, player = output / VIDEO, output / PLAYER
     try:
         ffmpeg = get_ffmpeg(args.ffmpeg)

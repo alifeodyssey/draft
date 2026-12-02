@@ -15,6 +15,9 @@ python -X utf8 scripts/inspect_galileo_x.py generated/galileo_x_<timestamp> --re
 
 编辑器选择 `galileo_x`，从 `New from defaults` 新建当前轮足设计，或加载本轮保存
 的新设计。`Generate` 会更新当前输出目录；要保留旧球足或旧参数，先新建/另存设计。
+编辑器将各机器人最后成功加载的 `Folder` 写入 `generated/.editor-selection.json`。
+重启后优先恢复上次项目，缺失或无法加载时会选择最新可加载的项目。
+没有项目时保持空选项，用 `New from defaults` 新建。
 旧生成目录不会自动升级。迁移旧设计时只带入机体、腿长、斜角、姿态、限位、颜色及
 轮胎等非电机独立输入；使用当前型号映射和派生表达式，不带入旧 L 类或 `j*_mot: L`，
 也不要让旧球足或旧电机包络表达式覆盖新高度。
@@ -28,6 +31,9 @@ python -X utf8 scripts/inspect_galileo_x.py generated/galileo_x_<timestamp> --re
 暂停物理运行后，在 `Torso Pitch` 拖动滑块，或输入 −180° 至 +180° 的角度并按
 Enter。步长为 0.5°。正角绕世界 +Y 轴使机头向下。`Pitch Reset` 将 Pitch
 归零，保留基座位置和腿关节角。四条腿的 J1、J2、J3 在 `Leg Joints` 中分组。
+同一区域的 `Base Z` 显示基座的世界 Z 坐标，滑块按 1 mm 调整，也可直接输入小数。
+保存姿态时以 m 记录。下方使用 MuJoCo 的轮胎、躯干与地面接触报告穿透，
+超过 2 mm 时显示部件及深度。
 
 用 `Save Pose` 为当前姿态命名。姿态保存在所选设计目录的 `poses.json` 中，
 包括浮动基座位置、四元数和全部关节角。在 `Pose to load` 中选择已保存姿态或
@@ -85,6 +91,8 @@ J1/J2/J3 使用 `motor_catalog.json` 中的 JM150/JM100/JM250，质量和圆柱�
 使用默认载荷时直接以 MATLAB 的 JSON 作为 `--overrides`。
 自定义工况时，将载荷参数与 MATLAB 几何参数一起写在同一份覆盖文件中。
 生成模型后将其目录和轨迹 CSV 传给 `scripts/simulate_galileo_standup.py`。
+起立结果默认写入 `eval_results/galileo_x/<设计目录>/standup/<运行时间>/`。
+设计 MJCF、参数与 `poses.json` 保存在原设计目录。
 逐步日志中的 `hardware_ground_normal_n` 和摘要中的 `hardware_floor_contact`
 记录膝部等非轮部件是否分担地面载荷。
 
@@ -97,7 +105,8 @@ J1/J2/J3 使用 `motor_catalog.json` 中的 JM150/JM100/JM250，质量和圆柱�
 python -X utf8 scripts/render_galileo_standup.py $galileoScene $galileoDynamics --play
 ```
 
-默认把 `standup_replay.mp4` 和 `standup_replay.html` 写入动力学 CSV 旁的 `replay` 目录。
+默认把 `standup_replay.mp4` 和 `standup_replay.html` 写入动力学结果旁的 `replay` 目录。
+读取旧设计目录里的动力学 CSV 时，回放也写入 `eval_results`。
 打开 HTML 可播放、暂停、拖动进度和全屏。支持用 `--output-dir` 指定新的输出目录。
 渲染使用 MuJoCo、Matplotlib 和 FFmpeg。FFmpeg 可通过 `--ffmpeg` 指定，也可从
 `PATH` 或 Python 的 `imageio-ffmpeg` 获取。
@@ -167,7 +176,7 @@ JM100/JM150/JM250 的连续力矩为 30/45/80 N·m，10s 峰值为 100/150/250 N
 并保存错误报告；不截断角度、不移动安装点。
 
 默认模型硬件最小离地间隙约 20 mm；具体腿长设计的轮子抬升量以新报告为准。
-输出 `inspection/sitting_clearance.json` 记录最小间隙、几何对、
+`eval_results/galileo_x/<设计目录>/inspection/sitting_clearance.json` 记录最小间隙、几何对、
 对应姿态和模型/参数哈希，`sitting_path.csv` 保存完整采样。`--render` 另输出
 站姿侧视图、三维图、关节轴图、转轮 GIF 和坐下路径 GIF。
 

@@ -316,6 +316,9 @@ details .count {
 .pitch-controls > input[type="range"] { flex: 1; min-width: 105px; accent-color: var(--accent); }
 .pitch-controls input[type="number"] { width: 8ch; }
 .pitch-field .hint { margin: 4px 0 0; }
+.base-z-controls { margin-top: 9px; }
+.ground-check { display: block; }
+.ground-check[data-kind="warning"] { color: var(--critical); font-weight: 600; }
 .pose-legs {
   display: grid; gap: 0 10px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
 }

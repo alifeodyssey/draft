@@ -19,6 +19,7 @@ import numpy as np
 import yaml
 
 from draft.generation.wheel_leg_inspection import inspect_matlab_keyframes, inspect_sitting
+from draft.paths import evaluation_dir
 
 
 def render_artifacts(folder: Path, output: Path, result, params: dict) -> None:
@@ -222,7 +223,7 @@ def main() -> int:
     if args.matlab_poses and args.render:
         parser.error('--render applies to the sitting-path inspection')
     folder = args.model_dir.resolve()
-    output = args.output_dir or folder / 'inspection'
+    output = args.output_dir or evaluation_dir('galileo_x', folder) / 'inspection'
     output.mkdir(parents=True, exist_ok=True)
     if args.matlab_poses:
         return inspect_matlab_exchange(folder, output)

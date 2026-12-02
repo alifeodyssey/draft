@@ -14,6 +14,8 @@ import mujoco
 import numpy as np
 from scipy.interpolate import BPoly
 
+from draft.paths import evaluation_dir
+
 
 LEGS = ("fl", "fr", "rl", "rr")
 JOINTS = tuple(f"{leg}_j{joint}" for leg in LEGS for joint in (1, 2, 3))
@@ -329,7 +331,8 @@ def main() -> int:
 
     scene = (args.scene / "scene.xml" if args.scene.is_dir() else args.scene).resolve()
     reference = args.reference.resolve()
-    output = args.output_dir or scene.parent / "standup" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    output = args.output_dir or evaluation_dir("galileo_x", scene.parent) / "standup" / stamp
     output = output.resolve()
     destinations = [output / name for name in ("standup_dynamics.csv", "motor_torques.png", "standup_summary.json")]
     try:

@@ -7,10 +7,12 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+import json
 import math
 import os
 from pathlib import Path
 import shutil
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 import yaml
@@ -29,6 +31,34 @@ from draft.editor.shared import RobotTypeConfig, load_yaml, new_timestamped_dir,
 _NON_PARAMETER_YAML = frozenset({"parameters_resolved.yaml", "feasibility_report.yaml"})
 _PAYLOAD_MASS = "payload_mass_kg"
 _LAST_PAYLOAD_MASS = "_editor_last_payload_mass_kg"
+_SELECTION_FILE = ".editor-selection.json"
+
+
+def read_selection(base: Path) -> tuple[str | None, dict[str, str]]:
+    try:
+        state = json.loads((base / _SELECTION_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, {}
+    if not isinstance(state, dict):
+        return None, {}
+    robot, folders = state.get("robot"), state.get("folders")
+    return (robot if isinstance(robot, str) else None,
+            {key: name for key, name in folders.items() if isinstance(name, str)}
+            if isinstance(folders, dict) else {})
+
+
+def write_selection(base: Path, robot: str, folders: dict[str, str]) -> None:
+    temporary = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=base,
+                                prefix=".editor-selection-", delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump({"robot": robot, "folders": folders}, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+        os.replace(temporary, base / _SELECTION_FILE)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def is_parameter_yaml(path: Path) -> bool:
@@ -70,19 +100,32 @@ class OutputFolders:
 
         self.dirs = dirs
         if self.selected not in dirs:
-            self.selected = self.names[0]
+            self.selected = next(iter(self.model_names()), "(none)")
         return self.names
+
+    def model_names(self) -> list[str]:
+        """Projects with model files, newest build first."""
+        builds: list[tuple[int, str]] = []
+        for name, folder in self.dirs.items():
+            path = self.mjcf(folder)
+            if path is None:
+                continue
+            try:
+                builds.append((path.stat().st_mtime_ns, name))
+            except OSError:
+                continue
+        return [name for _, name in sorted(builds, reverse=True)]
 
     @property
     def names(self) -> list[str]:
-        return list(self.dirs) or ["(none)"]
+        return (["(none)"] if self.selected_dir is None else []) + list(self.dirs)
 
     @property
     def selected_dir(self) -> Path | None:
         return self.dirs.get(self.selected)
 
     def select(self, name: str) -> Path | None:
-        self.selected = name
+        self.selected = name if name in self.dirs else "(none)"
         return self.selected_dir
 
     @property
