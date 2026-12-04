@@ -2,6 +2,7 @@
 
 import runpy
 import sys
+import xml.etree.ElementTree as ET
 
 import mujoco
 import numpy as np
@@ -70,6 +71,78 @@ def test_standup_uses_only_j1_j2_j3_references_for_control(tmp_path, monkeypatch
     (summary,) = results.glob("standup/*/standup_summary.json")
     assert (summary.parent / "standup_dynamics.csv").is_file()
     assert set(design.iterdir()) == before
+
+
+def test_reference_mode_starts_without_keyframes_and_locks_nonzero_wheel_angles(tmp_path):
+    script = runpy.run_path(str(repo_root() / "scripts" / "simulate_galileo_standup.py"))
+    RobotGenerator(robot_dir("galileo_x")).generate(tmp_path, params_override={
+        "matlab_exchange_version": 1, "j1_motor_inner_clearance_m": .18, "payload_mass_kg": 0,
+    })
+    scene = tmp_path / "scene.xml"
+    original = mujoco.MjModel.from_xml_path(str(scene))
+    stand = original.key("standing").qpos
+    robot_xml = tmp_path / "galileo_x.xml"
+    tree = ET.parse(robot_xml)
+    root = tree.getroot()
+    root.remove(root.find("keyframe"))
+    root.find("size").attrib.pop("nkey", None)
+    tree.write(robot_xml, encoding="utf-8")
+
+    start_xyz = [.012, -.034, .6]
+    start_quat = [np.cos(.15), 0, -np.sin(.15), 0]
+    wheel_angles = [.27, -.41, .54, -.62]
+    columns = dict(zip(script["BASE_FIELDS"], np.array([
+        [*start_xyz, *start_quat], [3., 4., 5., 1., 0., 0., 0.],
+    ]).T))
+    for name, angle in zip(script["WHEEL_INITIAL_FIELDS"], wheel_angles):
+        columns[name] = [angle, angle]
+    for joint in script["JOINTS"]:
+        start = stand[original.joint(joint).qposadr[0]] + .03
+        columns[f"{joint}_q_ref"] = [start, start + .02]
+        columns[f"{joint}_qd_ref"] = [0., 0.]
+        columns[f"{joint}_qdd_ref"] = [0., 0.]
+    columns["time"] = [0., .1]
+    reference = tmp_path / "two_samples.csv"
+
+    def write_reference():
+        headers = list(reversed(columns))
+        np.savetxt(reference, np.column_stack([columns[name] for name in headers]),
+                   delimiter=",", header=",".join(headers), comments="")
+
+    write_reference()
+    motion = script["read_reference"](reference, require_base=True)
+    for wheel_mode in ("passive", "locked"):
+        model = script["load_scene"](scene, wheel_mode)
+        assert model.nkey == 0 and model.nu == 12
+        result, report = script["simulate_standup"](
+            model, *motion, script["DEFAULT_KP"], script["DEFAULT_KD"], .02,
+            mode="reference", wheel_mode=wheel_mode,
+        )
+        assert report["initial_state_source"] == "reference_first_row"
+        assert report["reference_samples"] == 2
+        assert report["reference_end"]["torso_xyz_ref_m"] == [3., 4., 5.]
+        np.testing.assert_allclose([result[name][0] for name in script["BASE_FIELDS"]],
+                                   [*start_xyz, *start_quat], atol=1e-12)
+        assert result["torso_x_m"][-1] < .1
+        for wheel, angle in zip(script["WHEELS"], wheel_angles):
+            assert result[f"{wheel}_q_rad"][0] == angle
+            np.testing.assert_array_equal(result[f"{wheel}_tau_applied_nm"], 0)
+            np.testing.assert_array_equal(result[f"{wheel}_locked"], wheel_mode == "locked")
+            if wheel_mode == "locked":
+                np.testing.assert_allclose(result[f"{wheel}_q_rad"], angle, atol=1e-3)
+
+    for field, invalid, message in (
+        ("time", [0., 0.], "time must start"),
+        ("fl_j1_qdd_ref", [0., .1], "zero velocity and acceleration"),
+        ("fl_j1_qd_ref", [0., float("nan")], "must be finite"),
+        ("torso_qw", [0., 1.], "unit wxyz"),
+    ):
+        original_values = columns[field]
+        columns[field] = invalid
+        write_reference()
+        with pytest.raises(ValueError, match=message):
+            script["read_reference"](reference, require_base=True)
+        columns[field] = original_values
 
 
 def test_replay_reads_all_coordinates_by_name_and_keeps_endpoints(tmp_path):

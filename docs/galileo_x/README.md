@@ -96,6 +96,44 @@ J1/J2/J3 使用 `motor_catalog.json` 中的 JM150/JM100/JM250，质量和圆柱�
 逐步日志中的 `hardware_ground_normal_n` 和摘要中的 `hardware_floor_contact`
 记录膝部等非轮部件是否分担地面载荷。
 
+## MATLAB 多关键帧起立
+
+在 Vitruvio 使用 `exportGalileoMuJoCoReference(S.motion)` 导出原始
+`keyframe_trajectory.mat` 中的运动。用 `exportGalileoDraftDesign()` 导出设计 JSON。
+将设计 JSON 复制到另一个目录，保留文件名 `galileo_x_override.json`，
+在副本中设定 `"payload_mass_kg": 0`。在 Draft 根目录运行以下 PowerShell 命令，
+将两个路径替换为本次文件。Python 路径对应本机的 Conda `joint` 环境。
+
+```powershell
+$python = 'D:\software\dev\conda\envs\joint\python.exe'
+$design = '<空载 galileo_x_override.json 路径>'
+$reference = '<mujoco_reference.csv 路径>'
+$model = Join-Path (Get-Location).Path ('generated\biped_' + (Get-Date -Format 'yyyyMMdd_HHmmss'))
+& $python -X utf8 scripts/generate_robot.py --robot galileo_x --overrides $design --output-dir $model --fixed-output-dir
+& $python -X utf8 scripts/simulate_galileo_standup.py $model $reference --mode reference --wheel-mode passive
+& $python -X utf8 scripts/simulate_galileo_standup.py $model $reference --mode reference --wheel-mode locked
+```
+
+通用模式至少读取两个采样点，从 CSV 第一行设置自由基座和 J1–J4 初始角，初速度为零。
+CSV 的 J4 初始列为 `<leg>_j4_initial_rad`，程序只读取首行的这四个值。
+J1–J3 的 PD 伺服跟踪角度和角速度，躯干轨迹由重力、接触和关节驱动决定。
+两种模式都保留轮地接触。`passive` 允许轮轴被动滚动，`locked` 以关节等式约束
+将轮轴保持在初始角度，并单独记录约束反力矩。J4 的执行器输出在两个模式均为零。
+原有启动方式默认使用 `--mode legacy --wheel-mode passive`，检查 crouched 和
+standing 端点。
+
+通用模式在积分前检查空载、MATLAB 交换版本、腿长、J1 壳体净距、JM 配置、质量、
+关节轴方向与限位。设计 JSON 默认取场景旁的 `galileo_x_override.json`，也可由
+`--matlab-design` 指定。总质量允许 0.001 kg 的绝对误差，超差时程序给出两边
+质量并退出。
+
+- `standup_dynamics.csv` 记录关节施加力矩、PD 请求力矩和跟踪误差、轮胎法向力与
+  滑移速度、硬件接触力、实际与参考躯干姿态。跟踪误差为实际角度减参考角度。
+  `*_j4_locked` 为锁止状态，`*_j4_lock_torque_nm` 为等式约束反力矩。
+- `motor_torques.png` 绘制 12 个 J1–J3 的施加力矩。`base_tracking.png` 比较
+  MATLAB 与 MuJoCo 的基座 XYZ 和 Pitch，Pitch 以抬头为正。
+- `standup_summary.json` 记录模型核对、最后一个参考时刻的跟踪误差、扭矩峰值及接触统计。
+
 ## 起立动作与力矩回放
 
 将生成的 `scene.xml` 与同一工况的 `standup_dynamics.csv` 传给回放脚本。
